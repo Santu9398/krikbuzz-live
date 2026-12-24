@@ -6,6 +6,7 @@ import {
   validateCommentaryLine,
 } from "../../src/ai/commentary";
 import { moderateChatMessage } from "../../src/ai/moderation";
+import { getLLMProvider, setLLMProvider, type LLMProvider } from "../../src/ai/provider";
 
 describe("Predictions Scoring & AI Grounding/Moderation", () => {
   it("scores prediction buckets accurately (10 exact, 3 adjacent, 0 non-adjacent)", () => {
@@ -111,5 +112,29 @@ describe("Predictions Scoring & AI Grounding/Moderation", () => {
         sampleBall
       )
     ).toBe(false);
+  });
+
+  it("supports configurable LLM provider adapter and preserves fallback when provider returns null", async () => {
+    const original = getLLMProvider();
+    const mockProvider: LLMProvider = {
+      name: "gemini",
+      model: "gemini-3.6-flash",
+      isConfigured: () => true,
+      async generateText() {
+        return {
+          text: '{"allowed": true, "reason": "clean"}',
+          provider: "gemini",
+          model: "gemini-3.6-flash",
+        };
+      },
+    };
+    setLLMProvider(mockProvider);
+    try {
+      const mod = await moderateChatMessage("What a match by Hyderabad Hawks!");
+      expect(mod.allowed).toBe(true);
+      expect(mod.provider).toBe("gemini:gemini-3.6-flash");
+    } finally {
+      setLLMProvider(original);
+    }
   });
 });

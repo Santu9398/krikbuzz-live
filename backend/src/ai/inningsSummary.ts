@@ -1,7 +1,7 @@
 import type { InningsSummaryPayload } from "@krikbuzz/shared";
 import { calculateRunRate, formatOvers } from "@krikbuzz/shared";
 import { prisma } from "../config/prisma";
-import { getLLMProvider } from "./provider";
+import { getLLMProvider, recordAiMetric } from "./provider";
 
 export async function generateInningsSummary(
   matchId: string,
@@ -92,8 +92,9 @@ Facts: ${JSON.stringify({
 
     const aiRes = await provider.generateText(prompt, {
       temperature: 0.25,
-      maxOutputTokens: 180,
-      timeoutMs: 3500,
+      maxOutputTokens: 200,
+      timeoutMs: 6500,
+      purpose: "summary",
     });
 
     if (aiRes?.text) {
@@ -115,12 +116,17 @@ Facts: ${JSON.stringify({
                 ? parsed.summary.trim()
                 : highlights.join(" ");
             source = "ai";
+            recordAiMetric("summaryAi", 1);
           }
         } catch {
           // keep deterministic 3 highlights
         }
       }
     }
+  }
+
+  if (source === "fallback") {
+    recordAiMetric("summaryFallback", 1);
   }
 
   const saved = await prisma.inningsSummary.create({

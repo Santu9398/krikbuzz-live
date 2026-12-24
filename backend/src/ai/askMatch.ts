@@ -4,7 +4,7 @@ import {
   formatOvers,
 } from "@krikbuzz/shared";
 import { prisma } from "../config/prisma";
-import { getLLMProvider } from "./provider";
+import { getLLMProvider, recordAiMetric } from "./provider";
 
 export const UNSUPPORTED_QUESTION_RESPONSE =
   "I can only answer questions supported by the available data for this match.";
@@ -403,11 +403,13 @@ VerifiedFacts: ${JSON.stringify(facts)}`;
 
     const aiRes = await provider.generateText(prompt, {
       temperature: 0.2,
-      maxOutputTokens: 120,
-      timeoutMs: 3500,
+      maxOutputTokens: 140,
+      timeoutMs: 6000,
+      purpose: "ask",
     });
 
     if (aiRes && validateGroundedAnswer(aiRes.text, facts)) {
+      recordAiMetric("askAi", 1);
       return {
         answer: aiRes.text.trim(),
         intent,
@@ -418,6 +420,7 @@ VerifiedFacts: ${JSON.stringify(facts)}`;
     }
   }
 
+  recordAiMetric("askFallback", 1);
   return {
     answer: deterministicAnswer,
     intent,

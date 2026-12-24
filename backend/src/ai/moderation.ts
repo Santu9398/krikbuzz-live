@@ -1,4 +1,4 @@
-import { getLLMProvider } from "./provider";
+import { getLLMProvider, recordAiMetric } from "./provider";
 
 export interface ModerationDecision {
   allowed: boolean;
@@ -74,7 +74,8 @@ Message: ${JSON.stringify(cleaned)}`;
     const res = await provider.generateText(prompt, {
       temperature: 0,
       maxOutputTokens: 60,
-      timeoutMs: 2500,
+      timeoutMs: 4500,
+      purpose: "moderation",
     });
 
     if (res?.text) {
@@ -83,12 +84,13 @@ Message: ${JSON.stringify(cleaned)}`;
         try {
           const parsed = JSON.parse(jsonMatch[0]) as { allowed?: boolean; reason?: string };
           if (typeof parsed.allowed === "boolean") {
+            recordAiMetric("moderationAi", 1);
             return {
               allowed: parsed.allowed,
               reason: parsed.allowed
                 ? undefined
                 : parsed.reason || "Flagged by AI moderation.",
-              provider: res.provider,
+              provider: `${res.provider}:${res.model}`,
             };
           }
         } catch {
@@ -98,6 +100,7 @@ Message: ${JSON.stringify(cleaned)}`;
     }
   }
 
+  recordAiMetric("moderationRuleOrFallback", 1);
   return {
     allowed: true,
     provider: "fallback",

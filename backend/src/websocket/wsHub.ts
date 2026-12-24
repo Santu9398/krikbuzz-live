@@ -26,6 +26,8 @@ class MatchWebSocketHub {
   >();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private redisWired = false;
+  private lastSerializeMs = 0;
+  private lastBroadcastMs = 0;
 
   attach(server: HttpServer): void {
     this.wss = new WebSocketServer({ server, path: "/ws" });
@@ -260,8 +262,12 @@ class MatchWebSocketHub {
     if (!clients || clients.size === 0) return;
 
     // Serialize once for all live subscribers to minimize CPU overhead at scale
+    const tSer0 = performance.now();
     const serialized = JSON.stringify(event);
+    const tSer1 = performance.now();
+    this.lastSerializeMs = Number((tSer1 - tSer0).toFixed(3));
 
+    const tSend0 = performance.now();
     for (const client of clients) {
       if (client.socket.readyState !== WebSocket.OPEN) continue;
 
@@ -279,6 +285,7 @@ class MatchWebSocketHub {
 
       this.safeSendRaw(client, serialized);
     }
+    this.lastBroadcastMs = Number((performance.now() - tSend0).toFixed(3));
   }
 
   async broadcast(event: WsEventMessage): Promise<void> {
@@ -309,6 +316,13 @@ class MatchWebSocketHub {
       total += set.size;
     }
     return total;
+  }
+
+  getBroadcastMetrics(): { lastSerializeMs: number; lastBroadcastMs: number } {
+    return {
+      lastSerializeMs: this.lastSerializeMs,
+      lastBroadcastMs: this.lastBroadcastMs,
+    };
   }
 
   async close(): Promise<void> {

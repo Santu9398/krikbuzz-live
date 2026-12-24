@@ -1,7 +1,7 @@
 import type { BallPayload, CommentaryPayload } from "@krikbuzz/shared";
 import { prisma } from "../config/prisma";
 import { logger } from "../utils/logger";
-import { getLLMProvider } from "./provider";
+import { getLLMProvider, recordAiMetric } from "./provider";
 
 export function buildDeterministicCommentary(ball: BallPayload): string {
   const overBall = `${ball.overNumber - 1}.${ball.ballInOver}`;
@@ -35,7 +35,6 @@ export function validateCommentaryLine(text: string, ball: BallPayload): boolean
   if (trimmed.length < 12 || trimmed.length > 240) return false;
   if (/```|http|as an ai|cannot/i.test(trimmed)) return false;
 
-  // Guard against hallucinated large scores or invented records
   const allowedNumbers = new Set([
     ball.overNumber,
     ball.overNumber - 1,
@@ -62,11 +61,14 @@ type CommentaryBroadcastFn = (commentary: CommentaryPayload) => Promise<void> | 
 
 class CommentaryQueue {
   private readonly maxQueueSize = 40;
+  private readonly batchSize = 5;
+  private readonly maxBatchWaitMs = 10_000;
+  private readonly minAiBatchIntervalMs = 12_000; // ~5 RPM max -> quota-safe for 43,200 daily deliveries
   private readonly queue: BallPayload[] = [];
   private readonly pendingBallIds = new Set<string>();
+  private flushTimer: NodeJS.Timeout | null = null;
   private processing = false;
-  private lastAiCallAt = 0;
-  private readonly minAiIntervalMs = 4000; // quota-aware pacing for 2s simulator
+  private lastAiBatchAt = 0;
   private onComplete?: CommentaryBroadcastFn;
 
   setBroadcaster(fn: CommentaryBroadcastFn): void {
@@ -83,7 +85,22 @@ class CommentaryQueue {
     }
     this.pendingBallIds.add(ball.id);
     this.queue.push(ball);
-    void this.drain();
+
+    if (this.queue.length >= this.batchSize) {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+      }
+      void this.drain();
+      return;
+    }
+
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        void this.drain();
+      }, this.maxBatchWaitMs);
+    }
   }
 
   private async drain(): Promise<void> {
@@ -92,17 +109,18 @@ class CommentaryQueue {
 
     try {
       while (this.queue.length > 0) {
-        const ball = this.queue.shift();
-        if (!ball) break;
+        const batch = this.queue.splice(0, this.batchSize);
         try {
-          await this.processBall(ball);
+          await this.processBatch(batch);
         } catch (err) {
-          logger.warn("Commentary processing failed for ball", {
-            seq: ball.seq,
+          logger.warn("Commentary batch processing failed", {
+            count: batch.length,
             error: err instanceof Error ? err.message : String(err),
           });
         } finally {
-          this.pendingBallIds.delete(ball.id);
+          for (const b of batch) {
+            this.pendingBallIds.delete(b.id);
+          }
         }
       }
     } finally {
@@ -111,71 +129,124 @@ class CommentaryQueue {
   }
 
   async processBall(ball: BallPayload): Promise<CommentaryPayload> {
+    const results = await this.processBatch([ball]);
+    return results[0];
+  }
+
+  async processBatch(batch: BallPayload[]): Promise<CommentaryPayload[]> {
+    if (batch.length === 0) return [];
     const provider = getLLMProvider();
-    let text = buildDeterministicCommentary(ball);
-    let source: "ai" | "fallback" = "fallback";
-    let providerName = "deterministic";
-    let modelName: string | null = null;
-
     const now = Date.now();
-    const isPriorityBall = ball.isWicket || ball.isBoundaryFour || ball.isBoundarySix || ball.ballInOver === 6;
-    const withinBudget = now - this.lastAiCallAt >= this.minAiIntervalMs || isPriorityBall;
+    const aiLinesBySeq = new Map<number, { text: string; provider: string; model: string }>();
 
-    if (provider.isConfigured() && withinBudget) {
-      this.lastAiCallAt = now;
-      const prompt = `Write ONE vivid cricket commentary sentence (max 28 words) using ONLY these verified facts. Do NOT invent player stats, records, or numbers not listed.
-Facts:
-- Innings: ${ball.inningsNumber}, Over ${ball.overNumber - 1}.${ball.ballInOver}
-- Bowler: ${ball.bowlerName}, Batter: ${ball.batterName}
-- Outcome: ${ball.outcomeLabel}, Runs off bat: ${ball.runsOffBat}, Extras: ${ball.extras} (${ball.extraType}), Wicket: ${ball.isWicket ? ball.wicketType || "yes" : "no"}
-- Score after delivery: ${ball.scoreRunsAfter}/${ball.scoreWicketsAfter} (${ball.oversAfter} overs)`;
+    const withinQuotaInterval = now - this.lastAiBatchAt >= this.minAiBatchIntervalMs;
+
+    if (provider.isConfigured() && (withinQuotaInterval || batch.length === 1)) {
+      this.lastAiBatchAt = now;
+      const factsList = batch.map((ball) => ({
+        seq: ball.seq,
+        over: `${ball.overNumber - 1}.${ball.ballInOver}`,
+        bowler: ball.bowlerName,
+        batter: ball.batterName,
+        outcome: ball.outcomeLabel,
+        runsOffBat: ball.runsOffBat,
+        extras: ball.extras,
+        extraType: ball.extraType,
+        wicket: ball.isWicket ? ball.wicketType || "out" : null,
+        scoreAfter: `${ball.scoreRunsAfter}/${ball.scoreWicketsAfter}`,
+      }));
+
+      const prompt = `Write ONE vivid cricket commentary sentence (max 24 words) for EACH delivery below using ONLY its verified facts. Do NOT invent player stats, career milestones, or unprovided numbers.
+Return STRICT JSON: {"items":[{"seq":<number>,"text":"<sentence>"}]}
+Deliveries: ${JSON.stringify(factsList)}`;
 
       const aiRes = await provider.generateText(prompt, {
-        temperature: 0.4,
-        maxOutputTokens: 70,
-        timeoutMs: 3000,
+        temperature: 0.35,
+        maxOutputTokens: Math.min(480, batch.length * 80),
+        timeoutMs: 7000,
+        purpose: "commentary",
       });
 
-      if (aiRes && validateCommentaryLine(aiRes.text, ball)) {
-        text = aiRes.text.replace(/\s+/g, " ").trim();
-        source = "ai";
-        providerName = aiRes.provider;
-        modelName = aiRes.model;
+      if (aiRes?.text) {
+        const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          try {
+            const parsed = JSON.parse(jsonMatch[0]) as {
+              items?: Array<{ seq?: number; text?: string }>;
+            };
+            if (Array.isArray(parsed.items)) {
+              for (const item of parsed.items) {
+                if (typeof item.seq !== "number" || typeof item.text !== "string") continue;
+                const ball = batch.find((b) => b.seq === item.seq);
+                const clean = item.text.replace(/\s+/g, " ").trim();
+                if (ball && validateCommentaryLine(clean, ball)) {
+                  aiLinesBySeq.set(ball.seq, {
+                    text: clean,
+                    provider: aiRes.provider,
+                    model: aiRes.model,
+                  });
+                }
+              }
+              if (aiLinesBySeq.size > 0) {
+                recordAiMetric("commentaryAiBatches", 1);
+              }
+            }
+          } catch {
+            // Fall through cleanly to deterministic fallback for any unparsed entries
+          }
+        }
       }
     }
 
-    const saved = await prisma.commentary.upsert({
-      where: { ballId: ball.id },
-      update: { text, source, provider: providerName, model: modelName },
-      create: {
-        matchId: ball.matchId,
-        cycleId: ball.cycleId,
-        ballId: ball.id,
-        seq: ball.seq,
-        text,
-        source,
-        provider: providerName,
-        model: modelName,
-      },
-    });
+    const payloads: CommentaryPayload[] = [];
 
-    const payload: CommentaryPayload = {
-      id: saved.id,
-      matchId: saved.matchId,
-      cycleId: saved.cycleId,
-      seq: saved.seq,
-      text: saved.text,
-      source: saved.source === "ai" ? "ai" : "fallback",
-      provider: saved.provider,
-      model: saved.model,
-      createdAt: saved.createdAt.toISOString(),
-    };
+    for (const ball of batch) {
+      const aiLine = aiLinesBySeq.get(ball.seq);
+      const text = aiLine ? aiLine.text : buildDeterministicCommentary(ball);
+      const source: "ai" | "fallback" = aiLine ? "ai" : "fallback";
+      const providerName = aiLine ? aiLine.provider : "deterministic";
+      const modelName = aiLine ? aiLine.model : null;
 
-    if (this.onComplete) {
-      await this.onComplete(payload);
+      if (source === "ai") {
+        recordAiMetric("commentaryAiLines", 1);
+      } else {
+        recordAiMetric("commentaryFallbackLines", 1);
+      }
+
+      const saved = await prisma.commentary.upsert({
+        where: { ballId: ball.id },
+        update: { text, source, provider: providerName, model: modelName },
+        create: {
+          matchId: ball.matchId,
+          cycleId: ball.cycleId,
+          ballId: ball.id,
+          seq: ball.seq,
+          text,
+          source,
+          provider: providerName,
+          model: modelName,
+        },
+      });
+
+      const payload: CommentaryPayload = {
+        id: saved.id,
+        matchId: saved.matchId,
+        cycleId: saved.cycleId,
+        seq: saved.seq,
+        text: saved.text,
+        source: saved.source === "ai" ? "ai" : "fallback",
+        provider: saved.provider,
+        model: saved.model,
+        createdAt: saved.createdAt.toISOString(),
+      };
+      payloads.push(payload);
+
+      if (this.onComplete) {
+        await this.onComplete(payload);
+      }
     }
 
-    return payload;
+    return payloads;
   }
 }
 

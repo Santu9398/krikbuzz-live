@@ -28,6 +28,9 @@ class MatchSimulator {
   private running = false;
   private tickInFlight = false;
   private paused = false;
+  private lastScheduleDelayMs = 0;
+  private lastTxDurationMs = 0;
+  private lastStepTotalMs = 0;
 
   async ensureInitialized(): Promise<void> {
     // Ensure both original teams & 11 players each exist
@@ -169,8 +172,10 @@ class MatchSimulator {
     const intervalMs = env.SIMULATOR_INTERVAL_MS;
     const scheduleNext = (delayMs: number) => {
       if (!this.running) return;
+      const targetAt = Date.now() + delayMs;
       this.timer = setTimeout(async () => {
         const startedAt = Date.now();
+        this.lastScheduleDelayMs = Math.max(0, startedAt - targetAt);
         if (!this.paused) {
           await this.tickWithLock();
         }
@@ -205,6 +210,15 @@ class MatchSimulator {
 
   isPaused(): boolean {
     return this.paused;
+  }
+
+  getLatencyStats() {
+    return {
+      scheduleDelayMs: this.lastScheduleDelayMs,
+      txDurationMs: this.lastTxDurationMs,
+      stepTotalMs: this.lastStepTotalMs,
+      ...wsHub.getBroadcastMetrics(),
+    };
   }
 
   async restartCycle(matchId = DEMO_MATCH_ID): Promise<MatchSnapshot | null> {
@@ -253,33 +267,32 @@ class MatchSimulator {
   ): Promise<{ ball: BallPayload; snapshot: MatchSnapshot } | null> {
     if (this.tickInFlight) return null;
     this.tickInFlight = true;
+    const stepT0 = performance.now();
 
     try {
+      const txT0 = performance.now();
       const txResult = await prisma.$transaction(async (tx) => {
         const match = await tx.match.findUnique({ where: { id: matchId } });
         if (!match || !match.currentCycleId) return null;
 
-        const cycle = await tx.matchCycle.findUnique({
-          where: { id: match.currentCycleId },
-        });
-        if (!cycle) return null;
-
-        const innings = await tx.innings.findUnique({
-          where: {
-            cycleId_inningsNumber: {
-              cycleId: cycle.id,
-              inningsNumber: match.currentInningsNumber,
+        const [cycle, innings] = await Promise.all([
+          tx.matchCycle.findUnique({ where: { id: match.currentCycleId } }),
+          tx.innings.findUnique({
+            where: {
+              cycleId_inningsNumber: {
+                cycleId: match.currentCycleId,
+                inningsNumber: match.currentInningsNumber,
+              },
             },
-          },
-          include: {
-            battingTeam: { include: { players: { orderBy: { battingOrder: "asc" } } } },
-            bowlingTeam: { include: { players: { orderBy: { battingOrder: "asc" } } } },
-            batterStats: { orderBy: { battingPosition: "asc" } },
-            bowlerStats: true,
-          },
-        });
-
-        if (!innings || innings.isCompleted) return null;
+            include: {
+              battingTeam: { include: { players: { orderBy: { battingOrder: "asc" } } } },
+              bowlingTeam: { include: { players: { orderBy: { battingOrder: "asc" } } } },
+              batterStats: { orderBy: { battingPosition: "asc" } },
+              bowlerStats: true,
+            },
+          }),
+        ]);
+        if (!cycle || !innings || innings.isCompleted) return null;
 
         const strikerId = innings.strikerId ?? innings.battingTeam.players[0].id;
         const nonStrikerId = innings.nonStrikerId ?? innings.battingTeam.players[1].id;
@@ -352,38 +365,36 @@ class MatchSimulator {
           innings.bowlingTeam.players.find((p) => p.id === currentBowlerId) ??
           innings.bowlingTeam.players[0];
 
-        const createdBall = await tx.ball.create({
-          data: {
-            matchId,
-            cycleId: cycle.id,
-            inningsId: innings.id,
-            seq: nextSeq,
-            inningsNumber: innings.inningsNumber,
-            overNumber: applied.overNumber,
-            ballInOver,
-            batterId: strikerId,
-            nonStrikerId,
-            bowlerId: currentBowlerId,
-            runsOffBat: outcome.runsOffBat,
-            extras: outcome.extras,
-            extraType: outcome.extraType,
-            totalRuns: applied.totalDeliveryRuns,
-            isWicket: outcome.isWicket,
-            wicketType: outcome.wicketType,
-            dismissedPlayerId: outcome.isWicket ? strikerId : null,
-            isLegal: outcome.isLegal,
-            isBoundaryFour: outcome.isBoundaryFour,
-            isBoundarySix: outcome.isBoundarySix,
-            isFreeHit: innings.freeHitPending && outcome.isLegal,
-            outcomeLabel: outcome.outcomeLabel,
-            scoreRunsAfter: applied.newTotalRuns,
-            scoreWicketsAfter: applied.newWickets,
-            oversAfter: applied.oversAfter,
-          },
-        });
-
-        // Pipeline independent writes on the transaction connection to minimize round-trip latency
-        await Promise.all([
+        const [createdBall] = await Promise.all([
+          tx.ball.create({
+            data: {
+              matchId,
+              cycleId: cycle.id,
+              inningsId: innings.id,
+              seq: nextSeq,
+              inningsNumber: innings.inningsNumber,
+              overNumber: applied.overNumber,
+              ballInOver,
+              batterId: strikerId,
+              nonStrikerId,
+              bowlerId: currentBowlerId,
+              runsOffBat: outcome.runsOffBat,
+              extras: outcome.extras,
+              extraType: outcome.extraType,
+              totalRuns: applied.totalDeliveryRuns,
+              isWicket: outcome.isWicket,
+              wicketType: outcome.wicketType,
+              dismissedPlayerId: outcome.isWicket ? strikerId : null,
+              isLegal: outcome.isLegal,
+              isBoundaryFour: outcome.isBoundaryFour,
+              isBoundarySix: outcome.isBoundarySix,
+              isFreeHit: innings.freeHitPending && outcome.isLegal,
+              outcomeLabel: outcome.outcomeLabel,
+              scoreRunsAfter: applied.newTotalRuns,
+              scoreWicketsAfter: applied.newWickets,
+              oversAfter: applied.oversAfter,
+            },
+          }),
           tx.batterStats.upsert({
             where: { inningsId_playerId: { inningsId: innings.id, playerId: strikerId } },
             update: {
@@ -722,6 +733,7 @@ class MatchSimulator {
       }, { maxWait: 10000, timeout: 15000 });
 
       if (!txResult) return null;
+      this.lastTxDurationMs = Number((performance.now() - txT0).toFixed(2));
 
       // Broadcast immediately after DB commit without waiting on extra snapshot DB round-trips;
       // refresh the cached full snapshot asynchronously in the background when needed.
@@ -748,6 +760,12 @@ class MatchSimulator {
             }
           : await getMatchSnapshot(matchId);
 
+      // Keep WS ball payload compact by omitting redundant 24-ball history array
+      const wsSnapshot = snapshot ? { ...snapshot, recentBalls: [] } : undefined;
+      if (snapshot) {
+        wsHub.updateCachedSnapshot(matchId, snapshot);
+      }
+
       // Broadcast committed delivery immediately (<500ms, never waiting for AI or extra DB reads)
       await wsHub.broadcast({
         type: "ball",
@@ -755,8 +773,9 @@ class MatchSimulator {
         matchId,
         broadcastedAt: new Date().toISOString(),
         ball: txResult.ballPayload,
-        ...(snapshot ? { snapshot } : {}),
+        ...(wsSnapshot ? { snapshot: wsSnapshot } : {}),
       });
+      this.lastStepTotalMs = Number((performance.now() - stepT0).toFixed(2));
 
       // Refresh full batter/bowler snapshot asynchronously in background so REST + subsequent balls stay exact
       void getMatchSnapshot(matchId).then((fresh) => {

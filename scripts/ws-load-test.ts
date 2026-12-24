@@ -3,17 +3,42 @@ import WebSocket from "ws";
 const BASE_HTTP = (process.env.WS_TEST_URL || "http://localhost:3001").replace(/\/$/, "");
 const BASE_WS = BASE_HTTP.replace(/^http/, "ws");
 const CLIENT_COUNT = Number(process.env.WS_CLIENT_COUNT || 50);
-const WAIT_BALLS = Number(process.env.WS_WAIT_BALLS || 5);
+const WAIT_BALLS = Number(process.env.WS_WAIT_BALLS || 6);
 
 interface ClientResult {
   seqs: number[];
   broadcastLatenciesMs: number[];
+  clockAdjustedLatenciesMs: number[];
   dbAgeLatenciesMs: number[];
   duplicates: number;
   outOfOrder: number;
 }
 
+function percentile(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
+  return sorted[idx];
+}
+
+async function estimateClockOffsetMs(): Promise<number> {
+  const samples: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const t0 = Date.now();
+    const res = await fetch(`${BASE_HTTP}/api/health`);
+    const t1 = Date.now();
+    const data = (await res.json()) as { timestamp?: string };
+    if (data.timestamp) {
+      const serverMs = new Date(data.timestamp).getTime();
+      const midpoint = (t0 + t1) / 2;
+      samples.push(serverMs - midpoint);
+    }
+  }
+  samples.sort((a, b) => a - b);
+  return Math.round(samples[Math.floor(samples.length / 2)] ?? 0);
+}
+
 async function runLoadTest(): Promise<void> {
+  const clockOffsetMs = await estimateClockOffsetMs();
   const matchRes = await fetch(`${BASE_HTTP}/api/matches/demo`);
   if (!matchRes.ok) {
     throw new Error(`Failed to fetch /api/matches/demo: ${matchRes.status}`);
@@ -22,12 +47,13 @@ async function runLoadTest(): Promise<void> {
   const startSeq = match.currentSeq;
 
   console.log(
-    `Starting ${CLIENT_COUNT}-client WebSocket load test at ${BASE_WS}/ws?matchId=demo&since=${startSeq}`
+    `Starting ${CLIENT_COUNT}-client WebSocket load test at ${BASE_WS}/ws?matchId=demo&since=${startSeq} (clockOffsetMs=${clockOffsetMs})`
   );
 
   const results: ClientResult[] = Array.from({ length: CLIENT_COUNT }, () => ({
     seqs: [],
     broadcastLatenciesMs: [],
+    clockAdjustedLatenciesMs: [],
     dbAgeLatenciesMs: [],
     duplicates: 0,
     outOfOrder: 0,
@@ -70,13 +96,15 @@ async function runLoadTest(): Promise<void> {
           state.seqs.push(msg.seq);
           const now = Date.now();
           if (msg.broadcastedAt) {
-            state.broadcastLatenciesMs.push(
-              Math.max(0, now - new Date(msg.broadcastedAt).getTime())
+            const sentMs = new Date(msg.broadcastedAt).getTime();
+            state.broadcastLatenciesMs.push(Math.max(0, now - sentMs));
+            state.clockAdjustedLatenciesMs.push(
+              Math.max(0, now + clockOffsetMs - sentMs)
             );
           }
           if (msg.ball?.createdAt) {
             state.dbAgeLatenciesMs.push(
-              Math.max(0, now - new Date(msg.ball.createdAt).getTime())
+              Math.max(0, now + clockOffsetMs - new Date(msg.ball.createdAt).getTime())
             );
           }
 
@@ -97,7 +125,7 @@ async function runLoadTest(): Promise<void> {
     }
   });
 
-  // Disconnect first 10 clients, wait for 2 new deliveries, then reconnect with since=lastSeq
+  // Disconnect first 10 clients, wait for new deliveries, then reconnect with since=lastSeq
   const reconnectClients = sockets.slice(0, 10);
   const pauseSeq = results[0].seqs[results[0].seqs.length - 1];
   for (const ws of reconnectClients) {
@@ -141,12 +169,13 @@ async function runLoadTest(): Promise<void> {
     if (ws.readyState === WebSocket.OPEN) ws.close();
   }
 
-  const broadcastAll = results
-    .flatMap((r) => r.broadcastLatenciesMs)
-    .sort((a, b) => a - b);
-  const dbAgeAll = results
-    .flatMap((r) => r.dbAgeLatenciesMs)
-    .sort((a, b) => a - b);
+  const healthAfter = (await (await fetch(`${BASE_HTTP}/api/health`)).json()) as {
+    latencyMetrics?: unknown;
+  };
+
+  const broadcastAll = results.flatMap((r) => r.broadcastLatenciesMs).sort((a, b) => a - b);
+  const adjustedAll = results.flatMap((r) => r.clockAdjustedLatenciesMs).sort((a, b) => a - b);
+  const dbAgeAll = results.flatMap((r) => r.dbAgeLatenciesMs).sort((a, b) => a - b);
   const totalDuplicates = results.reduce((s, r) => s + r.duplicates, 0);
   const totalOutOfOrder = results.reduce((s, r) => s + r.outOfOrder, 0);
 
@@ -156,12 +185,26 @@ async function runLoadTest(): Promise<void> {
         clients: CLIENT_COUNT,
         ballsVerifiedPerClient: WAIT_BALLS,
         totalDeliveriesObserved: dbAgeAll.length,
-        broadcastMedianLatencyMs: broadcastAll[Math.floor(broadcastAll.length * 0.5)] ?? null,
-        broadcastP95LatencyMs: broadcastAll[Math.floor(broadcastAll.length * 0.95)] ?? null,
-        broadcastMaxLatencyMs: broadcastAll[broadcastAll.length - 1] ?? null,
-        dbAgeMedianLatencyMs: dbAgeAll[Math.floor(dbAgeAll.length * 0.5)] ?? 0,
-        dbAgeP95LatencyMs: dbAgeAll[Math.floor(dbAgeAll.length * 0.95)] ?? 0,
-        dbAgeMaxLatencyMs: dbAgeAll[dbAgeAll.length - 1] ?? 0,
+        clockOffsetMs,
+        rawBroadcastLatencyMs: {
+          median: percentile(broadcastAll, 0.5),
+          p95: percentile(broadcastAll, 0.95),
+          p99: percentile(broadcastAll, 0.99),
+          max: broadcastAll[broadcastAll.length - 1] ?? null,
+        },
+        clockAdjustedBroadcastLatencyMs: {
+          median: percentile(adjustedAll, 0.5),
+          p95: percentile(adjustedAll, 0.95),
+          p99: percentile(adjustedAll, 0.99),
+          max: adjustedAll[adjustedAll.length - 1] ?? null,
+        },
+        dbAgeLatencyMs: {
+          median: percentile(dbAgeAll, 0.5),
+          p95: percentile(dbAgeAll, 0.95),
+          p99: percentile(dbAgeAll, 0.99),
+          max: dbAgeAll[dbAgeAll.length - 1] ?? null,
+        },
+        serverPipelineMetrics: healthAfter.latencyMetrics ?? null,
         totalDuplicates,
         totalOutOfOrder,
         reconnectedClientsVerified: replayedCounts.length,

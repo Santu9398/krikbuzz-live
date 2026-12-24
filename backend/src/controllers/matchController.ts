@@ -8,6 +8,7 @@ import {
 } from "@krikbuzz/shared";
 import { answerMatchQuestion } from "../ai/askMatch";
 import { moderateChatMessage } from "../ai/moderation";
+import { getAiRuntimeStats } from "../ai/provider";
 import { prisma } from "../config/prisma";
 import { redisCoordinator } from "../config/redis";
 import type { AuthenticatedRequest } from "../middleware/auth";
@@ -59,6 +60,8 @@ export async function health(_req: Request, res: Response): Promise<void> {
     database: dbConnected ? "connected" : "degraded",
     redis: redisCoordinator.isReady() ? "connected" : "single-instance",
     wsClients: wsHub.getConnectedCount(),
+    latencyMetrics: matchSimulator.getLatencyStats(),
+    ai: getAiRuntimeStats(),
     timestamp: new Date().toISOString(),
   });
 }
