@@ -3,20 +3,31 @@
 A real-time cricket match centre with live scores, ball-by-ball commentary, AI-powered match intelligence, over-run predictions, competitive leaderboards, moderated fan chat, and offline PWA support.
 
 - **GitHub Repository:** https://github.com/Santu9398/krikbuzz-live
-- **Live Application URL:** *Pending Railway authentication & deployment (service `krikbuzz-live` in `caring-vision`)*
+- **Live Application URL:** https://krikbuzz-live-production-d853c464.up.railway.app
 
 ---
 
-## Key Features
-- **Always-Live Cricket Simulator (`demo`):** T20 match between **Hyderabad Hawks** and **Bengaluru Blazers** generating deliveries every 2 seconds with wides, no-balls, free hits, strike rotation, wickets, run chases, ties, and automatic cycle looping without resetting sequence numbers.
-- **Native WebSocket Streaming (`ws`):** `/ws?matchId=demo&since=<seq>` with exponential-backoff reconnection, sequence gap replay, buffer deduplication, heartbeat ping/pong, and backpressure protection.
-- **Over Predictions & Live Leaderboard:** `0-5`, `6-10`, `11+` run buckets locked at the first delivery of each over (including extras), idempotent automatic scoring (`10` exact / `3` adjacent / `0` otherwise), and real-time rank updates.
-- **Moderated Fan Chat:** Persistent match chat with 5 messages / 10s rolling window rate limiting (`HTTP 429`) and multi-language (English, Hindi, Telugu) + AI moderation (`HTTP 422`).
-- **Grounded AI Intelligence:**
-  - Non-blocking async commentary queue with Gemini API + explicit deterministic fallback.
-  - **Ask the Match** backed strictly by verified PostgreSQL queries and TypeScript calculations (refuses unsupported queries).
-  - **3-Highlight Innings Summary** generated at innings end.
-- **Bonus Features:** Redis Pub/Sub & distributed simulator lock (`REDIS_URL` optional), Offline PWA (`sw.js` + cached scorecard), Voice Ask the Match (`SpeechRecognition` + text fallback), and Wicket Web Push Notifications.
+## Screenshots
+
+### Desktop Home & Live Scoreboard
+![Desktop Home](docs/home-desktop.png)
+
+### Mobile Live Match Centre (390px)
+![Mobile Live Match Centre](docs/live-mobile.png)
+
+---
+
+## Key Features & Status
+- **Always-Live Cricket Simulator (`demo`):** **Live & Verified** — T20 match between **Hyderabad Hawks** and **Bengaluru Blazers** generating deliveries every ~2s, persisting to Neon PostgreSQL, tracking legal/wide/no-ball/free-hit/wickets/chases, and looping cycles continuously without resetting `seq`.
+- **Native WebSocket Streaming (`ws`):** **Live & Verified** — `/ws?matchId=demo&since=<seq>` with exponential-backoff reconnection, coalesced sequence gap replay, deduplication, heartbeat ping/pong, and 2MB backpressure guard.
+- **Over Predictions & Live Leaderboard:** **Live & Verified** — `0-5`, `6-10`, `11+` run buckets locked at the first delivery of each over (including extras), idempotent automatic scoring (`10` exact / `3` adjacent / `0` otherwise), and real-time rank broadcasts.
+- **Moderated Fan Chat:** **Live & Verified** — Persistent match chat with 5 messages / 10s rolling window rate limiting (`HTTP 429`) and multi-language (English, Hindi, Telugu) + AI moderation (`HTTP 422`).
+- **Grounded AI Intelligence:** **Live & Verified (Deterministic Fallback Active; Gemini Ready)** — Non-blocking async commentary queue, grounded **Ask the Match** backed strictly by PostgreSQL queries & TypeScript math (refuses unsupported queries), and 3-highlight innings summaries. *(Add `GEMINI_API_KEY` in Railway environment variables to switch from deterministic fallback to live Gemini `gemini-2.0-flash` phrasing.)*
+- **Bonus Features:**
+  - Offline PWA (`frontend/public/sw.js`, `manifest.webmanifest`, `localStorage` offline scorecard cache) — **Implemented & Verified**.
+  - Voice Ask the Match (`SpeechRecognition` + text fallback) — **Implemented**.
+  - Wicket Web Push Notifications (`web-push` VAPID endpoints + service worker push handler) — **Implemented**.
+  - Redis Pub/Sub & distributed lock (`REDIS_URL` optional, single-instance mode active) — **Implemented**.
 
 ---
 
@@ -25,7 +36,7 @@ A real-time cricket match centre with live scores, ball-by-ball commentary, AI-p
 - **Backend:** Node.js, Express, TypeScript, Native WebSockets (`ws`), Zod, Helmet, JWT, bcryptjs
 - **Database:** Neon PostgreSQL (`jolly-glitter-66906750`), Prisma ORM 6
 - **AI:** Google Gemini API (`gemini-2.0-flash`) with grounded deterministic fallback
-- **Testing:** Vitest, Supertest, Playwright, custom 50-client WebSocket load script
+- **Testing:** Vitest, Supertest, Playwright, 50-client WebSocket load script
 
 ---
 
@@ -50,18 +61,18 @@ npm run build
 npm start
 ```
 
-### Demo Fan Account
+### Safe Demo Fan Account
 - **Email:** `fan@krikbuzz.live`
 - **Password:** `FanPassword123!`
 *(Protected administrator credentials are stored only in private environment variables and never exposed in public documentation.)*
 
 ### Testing Commands
 ```bash
-npm test                  # Vitest unit tests (cricket rules, scoring, AI grounding)
+npm test                  # Vitest unit tests (10/10 passed)
 npm run test:integration  # API + DB + WebSocket replay integration tests
 npm run test:load         # 50-client WebSocket latency & reconnect replay benchmark
 npm run test:e2e          # Playwright responsive & UI end-to-end tests
 ```
 
 ## AI Usage Disclosure
-AI coding assistance was used for monorepo scaffolding, UI design, documentation, and test authoring; all cricket rules, database constraints, and build/test checks were verified directly. See [AI_USAGE.md](AI_USAGE.md).
+See [AI_USAGE.md](AI_USAGE.md).

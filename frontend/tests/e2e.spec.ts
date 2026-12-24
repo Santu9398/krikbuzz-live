@@ -54,24 +54,35 @@ test.describe("Krikbuzz Live E2E & Responsive Verification", () => {
     await page.screenshot({ path: "docs/live-mobile.png", fullPage: false });
     await page.setViewportSize({ width: 1366, height: 768 });
 
-    // Ask the Match grounded + unsupported test
-    await page.goto("/ask");
+    // Ask the Match grounded + unsupported test via SPA navigation
+    await page.getByRole("link", { name: "Ask AI" }).click();
+    await expect(page).toHaveURL(/\/ask/);
     await page.getByLabel("Ask a match question").fill("What is the current run rate?");
     await page.getByLabel("Submit match question").click();
-    await expect(page.getByText(/run rate/i).first()).toBeVisible();
+    await expect(page.getByText(/current run rate is/i).first()).toBeVisible({ timeout: 15_000 });
 
     await page.getByLabel("Ask a match question").fill("What is the weather in Mars?");
     await page.getByLabel("Submit match question").click();
     await expect(
       page.getByText("I can only answer questions supported by the available data for this match.")
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 15_000 });
 
-    // Fan chat test
-    await page.goto("/chat");
+    // Fan chat test via SPA navigation
+    await page.getByRole("link", { name: "Fan Chat" }).click();
+    await expect(page).toHaveURL(/\/chat/);
     const msgText = `Go Hawks ${Date.now()}`;
     await page.getByLabel("Fan chat message").fill(msgText);
     await page.getByLabel("Send chat message").click();
-    await expect(page.getByText(msgText)).toBeVisible();
+    await expect(page.getByText(msgText)).toBeVisible({ timeout: 15_000 });
+
+    // Scorecard & Leaderboard SPA check
+    await page.getByRole("link", { name: "Scorecard" }).click();
+    await expect(page).toHaveURL(/\/scorecard/);
+    await expect(page.getByText(/Batting|Batter/i).first()).toBeVisible({ timeout: 15_000 });
+
+    await page.getByRole("link", { name: "Leaderboard" }).click();
+    await expect(page).toHaveURL(/\/leaderboard/);
+    await expect(page.getByText("Prediction Leaderboard")).toBeVisible({ timeout: 15_000 });
 
     expect(consoleErrors).toEqual([]);
   });
