@@ -145,8 +145,13 @@ vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
 
-# Astro generated types
-.astro/
+# Neon & local tooling
+.neon
+playwright-report/
+test-results/
+backend/dist/
+frontend/dist/
+shared/dist/
 
 # Turbo Repo (https://turborepo.dev/)
 .turbo

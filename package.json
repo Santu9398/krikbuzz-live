@@ -1,0 +1,45 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Krikbuzz Live - AI-Powered Cricket Match Centre",
+  "workspaces": [
+    "shared",
+    "backend",
+    "frontend"
+  ],
+  "prisma": {
+    "schema": "backend/prisma/schema.prisma"
+  },
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c emerald,cyan \"npm run dev --workspace=backend\" \"npm run dev --workspace=frontend\"",
+    "build": "npm run build --workspace=shared && npm run db:generate && npm run build --workspace=backend && npm run build --workspace=frontend",
+    "start": "node backend/dist/server.js",
+    "test": "vitest run backend/tests/unit",
+    "test:integration": "vitest run backend/tests/integration",
+    "test:e2e": "playwright test",
+    "test:load": "tsx scripts/ws-load-test.ts",
+    "db:generate": "prisma generate --schema=backend/prisma/schema.prisma",
+    "db:migrate": "prisma migrate dev --schema=backend/prisma/schema.prisma",
+    "db:migrate:deploy": "prisma migrate deploy --schema=backend/prisma/schema.prisma",
+    "db:push": "prisma db push --schema=backend/prisma/schema.prisma",
+    "db:seed": "tsx backend/prisma/seed.ts",
+    "db:studio": "prisma studio --schema=backend/prisma/schema.prisma"
+  },
+  "dependencies": {
+    "@neon/config": "^1.19.0",
+    "@neon/env": "^2.1.32",
+    "@prisma/client": "^6.19.3",
+    "dotenv": "^18.0.10",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1",
+    "@types/node": "^20.17.10",
+    "concurrently": "^9.1.0",
+    "prisma": "^6.19.3",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.9"
+  }
+}
