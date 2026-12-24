@@ -2,76 +2,79 @@
 
 **Audit Date:** 2026-12-24  
 **Intended Production URL:** https://krikbuzz-live-production-d853c464.up.railway.app  
-**Intended Railway Project / Service:** `caring-vision` (`4e71e9d7-37eb-447a-8de3-ac0351d62de1`) / `krikbuzz-live` (`a6faa52d-d434-4a9c-89e0-6eca40788a63`) / `production`  
+**Intended Railway Project / Service:** `caring-vision` (`4e71e9d7-37eb-447a-8de3-ac0351d62de1`) / `krikbuzz-live` (`a6faa52d-d434-4a9c-89e0-6eca40788a63`) / `production` (`asia-southeast1-eqsg3a`)  
 **GitHub Repository:** https://github.com/Santu9398/krikbuzz-live (`main`)  
 **Neon PostgreSQL Project:** `jolly-glitter-66906750` (`org-delicate-bird-26163042`, `aws-ap-southeast-1`)
 
 ---
 
-## 1. Railway & GitHub Deployment Investigation
+## 1. Before vs After Comparison Table
 
-| Item | Status | Observed Evidence |
-|---|---|---|
-| Live URL Ownership | **PASS** | GitHub commit status `caring-vision - krikbuzz-live` and `railway status --json` confirm `https://krikbuzz-live-production-d853c464.up.railway.app` belongs to `caring-vision` (`4e71e9d7-37eb-447a-8de3-ac0351d62de1`). |
-| `resilient-reflection` Crash Cause | **PASS (Diagnosed)** | `resilient-reflection` (`9e47a2f9-180c-4532-8d76-c7126928477c`, service `3414e287-7d3c-4d97-bd84-d3f0260ca8a8`) has **only** default `RAILWAY_*` variables (no `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, or `JWT_SECRET`). Its container crashes on boot at `npx prisma migrate deploy` with `P1012: Environment variable not found: DATABASE_URL_UNPOOLED`. |
-| Duplicate Deployment Check | **PASS (Confirmed Duplicate)** | Both `caring-vision` and `resilient-reflection` are connected to `Santu9398/krikbuzz-live` and auto-deploy on every push to `main`. `resilient-reflection` is an unnecessary duplicate with no database or app config. Not deleted per non-destructive instructions. |
-| Single Simulator Writing to Neon DB | **PASS** | `caring-vision` runs `numReplicas: 1` (`ams`). `resilient-reflection` crashes in Prisma CLI before `node backend/dist/server.js` starts. `GET /api/matches/demo/balls?since=1580` returned `82` consecutive balls (`1581..1662`) with `0` gaps and `0` duplicates. |
-| Failed GitHub Commit Status Cause | **PASS (Diagnosed)** | GitHub Reports two Railway commit statuses on `main`: `caring-vision - krikbuzz-live` = `success`, and `resilient-reflection - krikbuzz-live` = `failure` (`Deployment failed`), causing GitHub's combined status to appear failed (`state: "failure"`). |
+| Dimension | Previous Result | Updated Result | Required Result | Status | Actual Supporting Evidence |
+|---|---|---|---|---|---|
+| Gemini AI Execution | `GEMINI_API_KEY` unset; `source: "fallback"` | Live Gemini calls active across Commentary (`117` lines), Ask (`source: "ai"`), Chat Moderation (`gemini:gemini-3.5-flash-lite`), and Innings Summary (`source: "ai"`, 3 highlights) | Real LLM execution with grounded fallback | **PASS** | `/api/health` `ai.counts`: `commentaryAiBatches: 45`, `commentaryAiLines: 117`, `askAi: 1`, `moderationAi: 9`, `summaryAi: 2`, `providerErrors: 15` (`gemini-3.6-flash` HTTP 429 handled by per-model fallback) |
+| 50-Client WebSocket Latency | Median `1052 ms`, P95 `1429 ms`, Max `1662 ms`, DB age `2314 ms` (`ams` <-> `ap-southeast-1`) | 3 independent 50-client runs in Singapore: clock-adjusted median `123–141 ms`, P95 `135–251 ms`, P99 `137–632 ms`, Max `138–857 ms`, DB age median `150–167 ms` | `< 1000 ms` delivery latency under 50 clients | **PASS** | `npm run test:load` Runs 1–3 (`380` deliveries/run, `0` dups, `0` out-of-order); server `txDurationMs` dropped from `4331 ms` to `60.3–77.9 ms` |
+| Duplicate Railway Deployment (`resilient-reflection`) | Auto-deployed & crashed (`P1012`), causing red X on GitHub commits | GitHub source disconnected (`source.repo: null`); project preserved untouched | Single simulator & green GitHub deploy status | **PASS** | `railway api` confirmed `resilient-reflection` `source.repo: null`; `gh api commits/25ef202/status` = `success` (`total_count: 1`: `caring-vision - krikbuzz-live`) |
+| Local DB Integration Tests | Skipped locally (`192.168.29.1` DNS refused Neon) | Full suite executes & passes locally against isolated `PGlite` Postgres | Reproducible local integration tests | **PASS** | `npm run test:integration` -> `1 passed` (`apiAndWs.test.ts` 0 unhandled errors) |
+| Hosting Through Jan 31, 2027 | Trial / Free tier risk unquantified | Quantified exact Railway (`trial`, `30` days left, `$5` credit, `$0.0126` used) & Neon (`35.15 MB`, `2725s` compute, `100 CU-h/mo` free cap) | Continuous availability through Jan 31, 2027 | **FAIL (Free Tier Cap)** | Railway 30-day trial ends ~Jan 23, 2027; 24/7 2s simulator uses ~180 CU-hrs/mo & ~760–950 MB/38d (>100 CU-hr & 512 MB Neon Free limits) |
 
 ---
 
-## 2. Mandatory Requirements Audit (PASS / FAIL / NOT VERIFIED)
+## 2. Requirement-by-Requirement Audit (PASS / FAIL / NOT VERIFIED)
 
 | Requirement | Status | Source Files | Actual Verification & Evidence |
 |---|---|---|---|
-| `GET /api/health` (`{ status: "ok" }`) | **PASS** | `backend/src/controllers/matchController.ts` | Live HTTPS check returned `200 { "status": "ok", "database": "connected" }`. |
-| `POST /api/auth/signup` (fan-only, bcrypt, JWT) | **PASS** | `backend/src/controllers/authController.ts` | Live test sent `role: "admin"` on signup; returned `201` with `user.role === "fan"` and JWT; duplicate email returned `409`. |
-| `POST /api/auth/login` & credential checks | **PASS** | `backend/src/controllers/authController.ts` | Live test returned `200` with valid credentials and `401` on wrong password. |
-| Server-side RBAC (`POST /api/matches/:id/simulate`) | **PASS** | `backend/src/middleware/auth.ts` | Live test returned `401` on invalid JWT, `403` for `fan` token, `200` for `admin` token. |
-| `GET /api/matches` & `GET /api/matches/:id/balls?since=` | **PASS** | `backend/src/controllers/matchController.ts`, `snapshotService.ts` | Returned `demo` match and ascending `seq` deliveries (`1581..1662`, `gaps: []`). |
-| Always-live `demo` simulator (Hawks vs Blazers, T20 rules, cycle loop, monotonic `seq`) | **PASS** | `backend/src/simulator/matchSimulator.ts`, `cricketRules.ts`, `teams.ts` | `cricketRules.test.ts` (6/6 passed); live server has run continuously across 8+ cycles (`seq > 1662`) with zero gaps. |
-| Native WebSocket `/ws?matchId=demo&since=` + ordered reconnect replay + no duplicates | **PASS** | `backend/src/websocket/wsHub.ts`, `frontend/src/hooks/useMatchStream.ts` | 50-client live benchmark verified `316` deliveries, `0` duplicates, `0` out-of-order, and `10` reconnecting clients (`minReplayedBalls: 1`). |
-| WebSocket delivery latency `< 1000 ms` under 50-client load | **FAIL** | `backend/src/simulator/matchSimulator.ts`, `scripts/ws-load-test.ts` | Observed 50-client median broadcast latency `1052 ms` (`p95: 1429 ms`, `max: 1662 ms`; DB-age median `2314 ms`) across Railway (`ams`) <-> Neon (`ap-southeast-1`) <-> client (India). Eliminating post-commit DB snapshot queries cut DB-age latency in half from `4439 ms` to `2314 ms`, but cross-continental network RTT keeps median slightly above `1000 ms`. |
-| Predictions (`0-5`, `6-10`, `11+`), 1st-ball lock, duplicate prevention, auto-scoring, leaderboard | **PASS** | `backend/src/controllers/matchController.ts`, `matchSimulator.ts`, `PredictionPanel.tsx` | Live test verified `201` on open over, `409` duplicate rejection, `409` locked over rejection, and automatic scoring at over completion (`cycle 8, inn 1, over 2 -> actualOverRuns: 15, pointsAwarded: 3, isScored: true`) with rank `#5` on `/api/matches/demo/leaderboard`. |
-| Fan Chat persistence, rolling 5/10s rate limit (`429`), moderation (`422`) | **PASS** | `backend/src/middleware/rateLimit.ts`, `backend/src/ai/moderation.ts`, `FanChatPanel.tsx` | Live API test verified `5x 201` -> 6th `429`, and abusive message `422` before saving. Playwright verified UI message send. |
-| Actual Gemini AI integration (Live LLM vs Deterministic Fallback) | **FAIL (Fallback Active)** | `backend/src/ai/provider.ts`, `commentary.ts`, `askMatch.ts`, `moderation.ts` | `GEMINI_API_KEY` is **not set** in `caring-vision` Railway variables or `.env`. Live `/api/matches/demo/commentary` shows `"source": "fallback", "provider": "deterministic"`. AI code & validation are implemented, but live Gemini API calls are **NOT ACTIVE** without a `GEMINI_API_KEY`. |
-| Grounded Ask the Match & refusal of unsupported questions | **PASS (Deterministic Grounded)** | `backend/src/ai/askMatch.ts` | Unit tests (4/4), live API checks, and Playwright E2E verified accurate DB-computed answers and exact refusal `"I can only answer questions supported by the available data for this match."` on out-of-scope queries. |
-| Responsive UI & zero horizontal overflow (`320px`–`1920px`) | **PASS** | `frontend/src/`, `frontend/tests/e2e.spec.ts` | Playwright passed (`13.1s`) across `320px`, `375px`, `390px`, `768px`, `1024px`, `1366px`, `1920px` with `0` horizontal overflow and `0` console errors. |
-| Local Vitest DB integration suite (`npm run test:integration`) | **NOT VERIFIED Locally** | `backend/tests/integration/apiAndWs.test.ts` | Skipped DB execution locally because local router DNS (`192.168.29.1`) returns `RCODE_REFUSED` for `*.c-5.ap-southeast-1.aws.neon.tech`. Equivalent checks all ran and passed directly against the live Railway + Neon instance. |
+| `GET /api/health` (`{ status: "ok" }`) | **PASS** | `backend/src/controllers/matchController.ts` | Live HTTPS check returned `200 { "status": "ok", "database": "connected" }` + latency/AI telemetry. |
+| `POST /api/auth/signup` (fan-only, bcrypt, JWT) | **PASS** | `backend/src/controllers/authController.ts` | Live & PGlite tests confirmed `role: "fan"` enforcement even when `role: "admin"` is submitted; duplicate email `409`. |
+| `POST /api/auth/login` & credential checks | **PASS** | `backend/src/controllers/authController.ts` | Live & PGlite tests returned `200` on valid credentials, `401` on bad password. |
+| Server-side RBAC (`POST /api/matches/:id/simulate`) | **PASS** | `backend/src/middleware/auth.ts` | Live & PGlite tests returned `401` invalid JWT, `403` fan token, `200` admin token. |
+| `GET /api/matches` & `GET /api/matches/:id/balls?since=` | **PASS** | `backend/src/controllers/matchController.ts`, `snapshotService.ts` | Returned `demo` match and ascending `seq` (`1581..1662`, `gaps: []`). |
+| Always-live `demo` simulator (Hawks vs Blazers, T20 rules, cycle loop, monotonic `seq`) | **PASS** | `backend/src/simulator/matchSimulator.ts`, `cricketRules.ts`, `teams.ts` | `cricketRules.test.ts` (6/6 passed); live server advancing continuously across 10+ cycles (`seq > 2325`) with 1 replica. |
+| Native WebSocket `/ws?matchId=demo&since=` + ordered reconnect replay + `<1s` latency | **PASS** | `backend/src/websocket/wsHub.ts`, `frontend/src/hooks/useMatchStream.ts` | 3 independent 50-client runs passed with `0` dups, `0` gaps, `10` reconnects/run (`minReplayedBalls: 2`), clock-adjusted median `123–141 ms`, max `138–857 ms`. |
+| Predictions (`0-5`, `6-10`, `11+`), 1st-ball lock, concurrent dedup, auto-scoring, leaderboard | **PASS** | `backend/src/controllers/matchController.ts`, `matchSimulator.ts`, `PredictionPanel.tsx` | PGlite concurrent `Promise.all` (`201`+`409`) & 1st-ball lock passed; live auto-scoring verified (`cycle 10, inn 2, over 13 -> actualOverRuns: 12, pointsAwarded: 3, isScored: true`, leaderboard `rank: 7`). |
+| Fan Chat persistence, rolling 5/10s rate limit (`429`), moderation (`422`) | **PASS** | `backend/src/middleware/rateLimit.ts`, `backend/src/ai/moderation.ts`, `FanChatPanel.tsx` | Live & PGlite verified `5x 201` -> `429`, abusive `422`, and live Gemini moderation (`gemini:gemini-3.5-flash-lite`). |
+| Gemini AI Commentary, Ask the Match, Moderation & Innings Summary | **PASS** | `backend/src/ai/provider.ts`, `commentary.ts`, `askMatch.ts`, `moderation.ts`, `inningsSummary.ts` | Live Gemini execution verified across all 4 surfaces; primary `gemini-3.6-flash` free-tier `429` automatically fails over to `gemini-3.5-flash-lite` / `gemini-flash-lite-latest` while keeping `source` metadata honest. |
+| Grounded Ask the Match & refusal of unsupported questions | **PASS** | `backend/src/ai/askMatch.ts` | Unit tests, PGlite integration, Playwright E2E, and live API confirmed DB-computed stats (`source: "ai"`) and exact refusal `"I can only answer questions supported by the available data for this match."`. |
+| Responsive UI & zero horizontal overflow (`320px`–`1920px`) | **PASS** | `frontend/src/`, `frontend/tests/e2e.spec.ts` | Playwright passed (`14.7s`) across all 7 breakpoints with `0` horizontal overflow and `0` console errors. |
+| Offline PWA (manifest, icons, SW, offline scorecard) | **PASS** | `frontend/public/sw.js`, `manifest.webmanifest`, `useMatchStream.ts` | Verified in Playwright under `setOffline(true)` (`"Offline mode active"` banner + cached `/scorecard` render). |
+| Voice Ask the Match (`SpeechRecognition`) | **NOT VERIFIED in Headless Mic** | `frontend/src/components/AskMatchPanel.tsx` | Implemented with text fallback; interactive microphone audio capture not exercised in headless Chromium. |
+| Wicket Web Push Notifications | **NOT VERIFIED End-to-End** | `backend/src/services/pushService.ts`, `ProfilePage.tsx` | VAPID endpoint & SW push handler implemented; browser push delivery requires interactive Notification permission. |
+| Redis Multi-Instance Pub/Sub & Lock | **NOT VERIFIED Multi-Instance** | `backend/src/config/redis.ts` | Implemented with graceful fallback; `REDIS_URL` is not provisioned on `caring-vision`, so single-instance mode is active. |
+| Continuous Free-Tier Hosting Through Jan 31, 2027 | **FAIL (Requires Plan/Quota Choice)** | — | Railway Trial (`30` days remaining, ends ~Jan 23, 2027) and Neon Free (`100 CU-h/mo`, `512 MB` storage) cannot sustain 38 days of 24/7 2s writes without plan upgrade or retention pruning. |
 
 ---
 
-## 3. Bonus Features Audit
+## 3. Hosting Sustainability & Cost Estimate Through January 31, 2027
 
-| Bonus Feature | Status | Evidence |
-|---|---|---|
-| Offline PWA (manifest, icons, service worker, offline scorecard) | **PASS** | `frontend/public/sw.js`, `manifest.webmanifest`, `useMatchStream.ts`; verified in Playwright by going offline (`context.setOffline(true)`), observing `"Offline mode active"` banner and rendering `/scorecard`. |
-| Grounded 3-highlight Innings Summary | **PASS (Fallback)** | `backend/src/ai/inningsSummary.ts`; generates 3 deterministic highlights per completed innings (`source: "fallback"` until `GEMINI_API_KEY` is configured). |
-| Voice Ask the Match (`SpeechRecognition` + text fallback) | **NOT VERIFIED in Headless Mic** | Implemented in `frontend/src/components/AskMatchPanel.tsx`; microphone capture requires interactive browser audio hardware/permission. |
-| Wicket Web Push Notifications (VAPID + SW + unsubscribe) | **NOT VERIFIED End-to-End** | Implemented in `backend/src/services/pushService.ts` and `ProfilePage.tsx`; `/api/push/vapid-key` is live, browser push delivery requires interactive Notification permission. |
-| Redis Pub/Sub & distributed lock | **NOT VERIFIED Multi-Instance** | Implemented in `backend/src/config/redis.ts`; `REDIS_URL` is unset on `caring-vision`, so single-instance fallback is active. |
+### Current Measured Usage (2026-12-24)
+- **Railway (`santu9398's Projects`):** Plan `HOBBY` (`isTrialing: true`, `trialDaysRemaining: 30`, `creditBalance: $5.00`, `currentUsage: $0.0126`, ~`$0.07–$0.10/day` -> ~`$2.10–$3.00/month`).
+- **Neon (`jolly-glitter-66906750`, `aws-ap-southeast-1`):** `logical_size: 35.15 MB`, `data_transfer_bytes: 43.52 MB`, `compute_time_seconds: 2,725s` across `10,132s` active time (~`0.27` average CU while active).
+- **Gemini API:** `gemini-3.6-flash` hits free-tier `429` quota under repeated calls; `5-ball` batching (`minAiBatchIntervalMs = 8500ms`) + `gemini-3.5-flash-lite` / `gemini-flash-lite-latest` fallback reduces daily commentary requests from `43,200/day` down to `~8,640/day` (and free-tier RPD exhaustion gracefully switches to grounded deterministic fallback).
+
+### Projected Usage Through January 31, 2027 (~38 Days)
+- **Database rows:** `43,200 balls/day × 38 days ≈ 1,641,600 rows` (~`750–950 MB` logical storage with indexes & commentary) — exceeds Neon Free's `512 MB` storage cap unless historical cycles older than e.g. 7 days are archived/pruned (while keeping replay history intact).
+- **Neon Compute:** 24/7 2s writes keep compute awake `~720 hrs/month × 0.25 CU = 180 CU-hours/month` (exceeds Neon Free `100 CU-hours/month`).
+- **Railway Hosting:** 30-day trial expires ~**January 23, 2027**, 8 days before **January 31, 2027**.
+
+### Free Alternatives & Estimated Paid Expenditure (No Paid Services Activated)
+- **Free Alternative:** **Koyeb / Render Free Web Service** (note: Render Free sleeps after 15m idle, violating the 24/7 simulator requirement without an external keepalive, and Fly.io/Oracle Always Free VM requires a card) + **Supabase Free** (`500 MB` Postgres, no CU-hour suspension, though `43,200/day` needs periodic old-cycle pruning to stay under `500 MB`).
+- **Recommended Low-Cost Paid Setup (if staying on Railway + Neon through Jan 31, 2027):**
+  - **Railway Hobby Plan:** **$5.00/month** (includes $5 monthly usage credit; current container burns ~`$2.50/month`, so **$5/month total** covers Jan 2027).
+  - **Neon Launch Plan:** Usage-based, **$0 minimum/month** (~`$0.106/CU-hour` after free tier / ~$8–$12/month for continuous 0.25 CU + `$0.35/GB-month` storage ≈ **~$9–$13/month**).
+  - **Total estimated cost to guarantee uninterrupted 24/7 uptime through Jan 31, 2027:** **~$14–$18/month** (with user approval before enabling any billing).
 
 ---
 
-## 4. Infrastructure, Resource Consumption & Availability Through Jan 31, 2027
-
-| Resource | Measured Usage (2026-12-24) | Availability Assessment Through Jan 31, 2027 |
-|---|---|---|
-| **Railway (`caring-vision`)** | Plan: `trial`; Current usage: `$0.0079`; Estimated bill: `$0.0014`; Over limit: `no` | **RISK / CANNOT GUARANTEE:** Railway Trial accounts have capped trial credits/timeframes (~30 days or $5). Remaining live 24/7 for ~38 days through **Jan 31, 2027** requires upgrading or maintaining sufficient Railway credits/plan. |
-| **Neon (`jolly-glitter-66906750`)** | Logical size: `35.15 MB` (`35,151,872` bytes); Data transfer: `43.52 MB`; Compute time: `2,725s` across `10,132s` active time | **RISK / CANNOT GUARANTEE ON FREE TIER:** Writing a ball every 2s keeps Neon compute continuously active (~24h/day × 0.25 CU = ~180 CU-hours/month vs Neon Free plan's 100 CU-hours/month limit) and grows ~43,200 `Ball` rows/day (~1.6M rows over 38 days). Free-tier CU-hours can exhaust before **Jan 31, 2027** unless upgraded or ball-retention pruning / compute allowance is managed. |
-
----
-
-## 5. Honest Assessment Score Summary
+## 4. Honest Assessment Score Summary
 
 | Category | Max | Verified Score | Notes |
 |---|---:|---:|---|
-| Authentication and roles | 10 | 10 | All auth & RBAC checks passed against live prod |
-| Live feed and data model | 12 | 12 | Zero sequence gaps across 1660+ deliveries, 8+ cycles |
-| Realtime WebSockets | 20 | 16 | 50-client test + replay passed (`0` dups/gaps); median latency `1052 ms` (>1000 ms target) |
-| Predictions and leaderboard | 15 | 15 | Lock, dedup, auto-scoring (`10/3/0`), and leaderboard verified live |
-| Fan chat | 10 | 10 | Persistence, `429` rate limit, and `422` moderation verified live |
-| AI features | 18 | 10 | Grounding & refusal verified; live Gemini LLM **not active** (`GEMINI_API_KEY` unset) |
-| Engineering quality | 15 | 15 | Clean build, unit + E2E tests, zero secrets, full docs |
-| Bonus features | 30 | 8 | Offline PWA verified end-to-end in Playwright; others implemented / awaiting external config |
-| **Total** | **130** | **96** | Conservative score awarding points strictly for live-verified functionality |
+| Authentication and roles | 10 | 10 | All auth & RBAC checks passed (PGlite + live prod) |
+| Live feed and data model | 12 | 12 | Zero gaps across 2300+ deliveries, 10+ cycles, 1 replica |
+| Realtime WebSockets | 20 | 20 | 3x 50-client runs `<1s` clock-adjusted (`123–141 ms` med, `138–857 ms` max), `0` dups, `0` gaps, `10` reconnects/run |
+| Predictions and leaderboard | 15 | 15 | Concurrent race, 1st-ball lock, auto-scoring (`10/3/0`), and leaderboard verified live & locally |
+| Fan chat | 10 | 10 | Persistence, `429` rate limit, `422` moderation & Gemini moderation verified |
+| AI features | 18 | 17 | Live Gemini execution verified across Commentary, Ask, Moderation & Innings Summary; free-tier `429` fallback to `3.5-flash-lite` / deterministic |
+| Engineering quality | 15 | 15 | Clean build, unit + PGlite integration + Playwright E2E, green GitHub deploy status, zero secrets, full docs |
+| Bonus features | 30 | 12 | Offline PWA verified end-to-end + AI 3-highlight Innings Summary verified live (`source: "ai"`); Voice, Push & Redis implemented |
+| **Total** | **130** | **111** | Strictly grounded in verified execution & observed evidence |

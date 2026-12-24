@@ -64,16 +64,15 @@ Implemented in `backend/src/websocket/wsHub.ts` (server) and `frontend/src/hooks
   - Updates `Prediction` atomically with `where: { id, isScored: false }` (`updateMany`) before incrementing `User.totalPoints`.
 
 ## 7. AI Grounding & Commentary Pipeline
-- **Commentary (`backend/src/ai/commentary.ts`)**: deliveries commit and broadcast immediately; commentary is enqueued into a bounded async queue (`maxQueueSize = 40`) with quota-aware pacing (`minAiIntervalMs = 4000ms`), output number validation (`validateCommentaryLine`), and honest `source: "ai" | "fallback"` labeling.
+- **Commentary (`backend/src/ai/commentary.ts`)**: deliveries commit and broadcast immediately; commentary is enqueued into a bounded async queue (`maxQueueSize = 40`, `batchSize = 5`, `maxBatchWaitMs = 10000`, `minAiBatchIntervalMs = 8500`) that calls Gemini once per 5 deliveries with JSON response parsing, per-line number validation (`validateCommentaryLine`), and honest `source: "ai" | "fallback"` labeling.
+- **Provider Fallback (`backend/src/ai/provider.ts`)**: reads `GEMINI_MODEL` (`gemini-3.6-flash`) as primary and maintains per-model cooldowns so `429`/`503`/`404` responses automatically fail over to `gemini-3.5-flash-lite` and `gemini-flash-lite-latest` without blocking interactive endpoints.
 - **Ask the Match (`backend/src/ai/askMatch.ts`)**:
   1. `classifyMatchQuestion` rejects out-of-scope and prompt-injection queries with `"I can only answer questions supported by the available data for this match."`
   2. Approved intent selects a deterministic Prisma query and computes exact math in TypeScript.
   3. Optional Gemini phrasing is validated (`validateGroundedAnswer`) so no unverified numbers can appear; otherwise deterministic templates are returned.
 - **Moderation (`backend/src/ai/moderation.ts`)**: normalized multi-language rule filter (English, Hindi, Telugu, transliterated abuse + spam URLs) followed by optional Gemini classification; rejects unsafe messages with HTTP `422`.
 
-## 8. Redis Multi-Instance & Scaling Strategy (100,000 Fans)
-- `backend/src/config/redis.ts` provides Redis Pub/Sub (`krikbuzz:events`), distributed simulator lock (`lock:simulator:demo`), and sliding-window rate limiting (`rl:chat:*`) with automatic single-instance fallback when `REDIS_URL` is absent.
-- **Scaling to 100,000 concurrent fans**:
-  - Horizontally scale stateless Express + `ws` pods behind a WebSocket-sticky load balancer; only one pod holds the simulator lock while all pods fan out via Redis Pub/Sub.
-  - Offload initial REST snapshots to Redis cache (TTL 1–2s) and use Neon read replicas for analytical/leaderboard queries.
-  - Batch WebSocket JSON serialization once per ball event instead of `JSON.stringify` per socket, and tune OS `ulimit -n` / keepalive buffers.
+## 8. Colocation, Latency Optimization & Scaling Strategy (100,000 Fans)
+- **Region Colocation:** Production `caring-vision` runs in Railway Singapore (`asia-southeast1-eqsg3a`) colocated with Neon PostgreSQL (`aws-ap-southeast-1`), reducing `$transaction` latency from `~4,331 ms` (Amsterdam) to `~60–86 ms`.
+- **Lean Payloads & Pipeline:** `stepMatch` pipelines DB writes inside a single `Promise.all` block, updates the in-memory `MatchSnapshot` immediately after commit without post-commit snapshot round-trips, strips redundant `recentBalls` from live WS `ball` frames, and serializes JSON once per broadcast (`lastSerializeMs < 0.1 ms`).
+- **Redis Multi-Instance & 100k Scale:** `backend/src/config/redis.ts` provides Redis Pub/Sub (`krikbuzz:events`), distributed simulator lock (`lock:simulator:demo`), and sliding-window rate limiting (`rl:chat:*`) with single-instance fallback when `REDIS_URL` is absent. For 100,000 concurrent fans, scale stateless Express + `ws` pods behind a WebSocket-sticky load balancer with Redis Pub/Sub and Neon read replicas.

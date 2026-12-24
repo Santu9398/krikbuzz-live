@@ -68,7 +68,7 @@ In `submitPrediction` (`backend/src/controllers/matchController.ts`):
 - **First-ball lock**: Inside a `prisma.$transaction`, the server counts `tx.ball.count({ where: { cycleId, inningsNumber, overNumber } })`. Even if the first delivery was a wide or no-ball (`isLegal: false`), `count > 0`, so late submissions are rejected with `409 OVER_LOCKED`.
 
 ### 6. How do you ensure the live feed continues when AI is slow or down?
-In `matchSimulator.ts` (`stepMatch`), the simulator commits the `Ball` to PostgreSQL and immediately calls `wsHub.broadcast(...)`. Only **after** broadcasting does it call `commentaryQueue.enqueue(ball)`. `CommentaryQueue` (`backend/src/ai/commentary.ts`) runs asynchronously with a bounded queue (`maxQueueSize = 40`), a `3000ms` timeout, 30-second cooldown on HTTP `429`, and automatic fallback to `buildDeterministicCommentary(ball)`.
+In `matchSimulator.ts` (`stepMatch`), the simulator commits the `Ball` to PostgreSQL and immediately calls `wsHub.broadcast(...)`. Only **after** broadcasting does it call `commentaryQueue.enqueue(ball)`. `CommentaryQueue` (`backend/src/ai/commentary.ts`) batches up to `5` balls into one Gemini prompt (`minAiBatchIntervalMs = 8500ms`, `7000ms` timeout). In `backend/src/ai/provider.ts`, each model (`gemini-3.6-flash` primary -> `gemini-3.5-flash-lite` -> `gemini-flash-lite-latest`) has its own independent cooldown (`modelCooldownUntil`), so HTTP `429` on `gemini-3.6-flash` fails over automatically without blocking Ask the Match or Chat Moderation, and falls back to `buildDeterministicCommentary(ball)` (`source: "fallback"`) if all models are rate-limited.
 
 ### 7. How do you prevent two backend instances from generating the same delivery?
 1. **Redis distributed lock** (`acquireLock("lock:simulator:demo", 4000)` in `backend/src/config/redis.ts`): Only the instance holding the lock runs `tickWithLock()`.
@@ -184,7 +184,7 @@ In `shared/src/index.ts`:
 39. **Why normalize text before regex moderation?**  
     Simple leetspeak substitutions (`@ -> a`, `3 -> e`, `0 -> o`) and repeated letters (`aaaa -> aa`) catch obfuscated slurs before even calling the LLM.
 40. **How do you handle 43,200 daily deliveries without blowing AI quotas?**  
-    `CommentaryQueue` enforces a `minAiIntervalMs` cooldown (`4000ms`), prioritizes boundaries/wickets/over-ends, backs off 30s on HTTP `429`, and uses `buildDeterministicCommentary` as an explicit `fallback` source.
+    `CommentaryQueue` batches `5` deliveries into a single Gemini JSON prompt every `~10s` (`minAiBatchIntervalMs = 8500ms`), cutting daily requests ~5x, uses per-model cooldowns (`gemini-3.6-flash` -> `gemini-3.5-flash-lite` -> `gemini-flash-lite-latest`), and falls back transparently to `buildDeterministicCommentary` (`source: "fallback"`).
 41. **Why never label fallback commentary as `source: "ai"`?**  
     Transparency and auditability: `Commentary.source` is strictly `"ai"` only when Gemini returned a valid response that passed `validateCommentaryLine`.
 42. **What happens if Gemini takes 10 seconds to respond?**  
@@ -200,11 +200,11 @@ In `shared/src/index.ts`:
 46. **How does the Offline PWA work?**  
     `frontend/public/sw.js` caches the app shell and `/api/matches` responses (`DATA_CACHE`), while `useMatchStream` caches the latest `MatchSnapshot` + `lastUpdatedAt` in `localStorage`.
 47. **What does the 50-client WebSocket load test verify?**  
-    `scripts/ws-load-test.ts` connects 50 concurrent sockets, records median/p95/max broadcast latency, checks for 0 duplicates/out-of-order sequences, and tests mid-stream disconnect + ordered `since` replay.
-48. **What does Playwright test?**  
-    `frontend/tests/e2e.spec.ts` checks 7 viewport widths (`320px` to `1920px`) for zero horizontal overflow, console errors, registration, Ask the Match grounding/refusal, and Fan Chat.
-49. **Why use `vitest` + `supertest` for backend tests?**  
-    Fast TypeScript execution for pure unit tests (`cricketRules.test.ts`) and real HTTP + WebSocket integration testing (`apiAndWs.test.ts`) without mocking Express routing.
+    `scripts/ws-load-test.ts` estimates client-server clock offset via `/api/health`, connects 50 concurrent sockets, records raw, clock-adjusted, and DB-age latency (`median`, `p95`, `p99`, `max`), verifies `0` duplicates/out-of-order sequences, and checks 10 mid-stream disconnects replaying missed balls via `since`.
+48. **How did you cut WebSocket latency from >2s down to ~140ms?**  
+    By colocating Railway (`asia-southeast1-eqsg3a`, Singapore) with Neon (`aws-ap-southeast-1`, Singapore) (cutting `txDurationMs` from `4331 ms` to `60–86 ms`), pipelining writes inside `stepMatch`, stripping redundant `recentBalls` from live WS frames, and eliminating post-commit snapshot round-trips.
+49. **Why use `vitest` + `supertest` + `PGlite` for backend tests?**  
+    `vitest` runs fast unit tests (`cricketRules.test.ts`), and `@electric-sql/pglite` + `PGLiteSocketServer` runs an isolated real PostgreSQL instance in-memory locally so `apiAndWs.test.ts` tests real Prisma SQL, constraints, and WebSocket replay without touching production Neon.
 50. **How does Railway know the container is healthy?**  
     `railway.json` sets `healthcheckPath: "/api/health"`, and `server.ts` binds to `0.0.0.0` on `process.env.PORT`.
 51. **Why run `prisma migrate deploy` in the container `CMD` instead of build time?**  
