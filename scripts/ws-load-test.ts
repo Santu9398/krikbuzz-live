@@ -7,7 +7,8 @@ const WAIT_BALLS = Number(process.env.WS_WAIT_BALLS || 5);
 
 interface ClientResult {
   seqs: number[];
-  latenciesMs: number[];
+  broadcastLatenciesMs: number[];
+  dbAgeLatenciesMs: number[];
   duplicates: number;
   outOfOrder: number;
 }
@@ -26,7 +27,8 @@ async function runLoadTest(): Promise<void> {
 
   const results: ClientResult[] = Array.from({ length: CLIENT_COUNT }, () => ({
     seqs: [],
-    latenciesMs: [],
+    broadcastLatenciesMs: [],
+    dbAgeLatenciesMs: [],
     duplicates: 0,
     outOfOrder: 0,
   }));
@@ -53,6 +55,7 @@ async function runLoadTest(): Promise<void> {
         const msg = JSON.parse(String(raw)) as {
           type: string;
           seq?: number;
+          broadcastedAt?: string;
           ball?: { createdAt?: string };
         };
         if (msg.type === "ball" && typeof msg.seq === "number") {
@@ -65,9 +68,16 @@ async function runLoadTest(): Promise<void> {
             state.outOfOrder += 1;
           }
           state.seqs.push(msg.seq);
+          const now = Date.now();
+          if (msg.broadcastedAt) {
+            state.broadcastLatenciesMs.push(
+              Math.max(0, now - new Date(msg.broadcastedAt).getTime())
+            );
+          }
           if (msg.ball?.createdAt) {
-            const lat = Math.max(0, Date.now() - new Date(msg.ball.createdAt).getTime());
-            state.latenciesMs.push(lat);
+            state.dbAgeLatenciesMs.push(
+              Math.max(0, now - new Date(msg.ball.createdAt).getTime())
+            );
           }
 
           if (state.seqs.length === WAIT_BALLS) {
@@ -131,10 +141,12 @@ async function runLoadTest(): Promise<void> {
     if (ws.readyState === WebSocket.OPEN) ws.close();
   }
 
-  const allLatencies = results.flatMap((r) => r.latenciesMs).sort((a, b) => a - b);
-  const median = allLatencies[Math.floor(allLatencies.length * 0.5)] ?? 0;
-  const p95 = allLatencies[Math.floor(allLatencies.length * 0.95)] ?? 0;
-  const max = allLatencies[allLatencies.length - 1] ?? 0;
+  const broadcastAll = results
+    .flatMap((r) => r.broadcastLatenciesMs)
+    .sort((a, b) => a - b);
+  const dbAgeAll = results
+    .flatMap((r) => r.dbAgeLatenciesMs)
+    .sort((a, b) => a - b);
   const totalDuplicates = results.reduce((s, r) => s + r.duplicates, 0);
   const totalOutOfOrder = results.reduce((s, r) => s + r.outOfOrder, 0);
 
@@ -143,10 +155,13 @@ async function runLoadTest(): Promise<void> {
       {
         clients: CLIENT_COUNT,
         ballsVerifiedPerClient: WAIT_BALLS,
-        totalDeliveriesObserved: allLatencies.length,
-        medianLatencyMs: median,
-        p95LatencyMs: p95,
-        maxLatencyMs: max,
+        totalDeliveriesObserved: dbAgeAll.length,
+        broadcastMedianLatencyMs: broadcastAll[Math.floor(broadcastAll.length * 0.5)] ?? null,
+        broadcastP95LatencyMs: broadcastAll[Math.floor(broadcastAll.length * 0.95)] ?? null,
+        broadcastMaxLatencyMs: broadcastAll[broadcastAll.length - 1] ?? null,
+        dbAgeMedianLatencyMs: dbAgeAll[Math.floor(dbAgeAll.length * 0.5)] ?? 0,
+        dbAgeP95LatencyMs: dbAgeAll[Math.floor(dbAgeAll.length * 0.95)] ?? 0,
+        dbAgeMaxLatencyMs: dbAgeAll[dbAgeAll.length - 1] ?? 0,
         totalDuplicates,
         totalOutOfOrder,
         reconnectedClientsVerified: replayedCounts.length,

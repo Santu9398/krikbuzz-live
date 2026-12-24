@@ -284,8 +284,9 @@ export type WsEventMessage =
       type: "ball";
       seq: number;
       matchId: string;
+      broadcastedAt?: string;
       ball: BallPayload;
-      snapshot: MatchSnapshot;
+      snapshot?: MatchSnapshot;
     }
   | {
       type: "commentary";

@@ -124,7 +124,7 @@ class MatchWebSocketHub {
     }
   }
 
-  private safeSend(client: ClientState, payload: unknown): void {
+  private safeSendRaw(client: ClientState, serialized: string): void {
     if (client.socket.readyState !== WebSocket.OPEN) return;
     if (client.socket.bufferedAmount > 2 * 1024 * 1024) {
       logger.warn("WebSocket client backpressure threshold exceeded; dropping frame", {
@@ -133,7 +133,11 @@ class MatchWebSocketHub {
       });
       return;
     }
-    client.socket.send(JSON.stringify(payload));
+    client.socket.send(serialized);
+  }
+
+  private safeSend(client: ClientState, payload: unknown): void {
+    this.safeSendRaw(client, JSON.stringify(payload));
   }
 
   private async getHighWaterSeq(matchId: string): Promise<number> {
@@ -189,15 +193,17 @@ class MatchWebSocketHub {
           since
         );
         if (snapshot) {
-          for (const ball of missingBalls) {
+          for (let i = 0; i < missingBalls.length; i++) {
+            const ball = missingBalls[i];
             if (client.socket.readyState !== WebSocket.OPEN) return;
             if (ball.seq <= client.lastSentSeq) continue;
+            const isLast = i === missingBalls.length - 1;
             this.safeSend(client, {
               type: "ball",
               seq: ball.seq,
               matchId: client.matchId,
               ball,
-              snapshot,
+              ...(isLast ? { snapshot } : {}),
             });
             client.lastSentSeq = ball.seq;
             replayedCount += 1;
@@ -243,7 +249,7 @@ class MatchWebSocketHub {
   }
 
   private deliverToLocalClients(event: WsEventMessage): void {
-    if (event.type === "ball" || event.type === "match_start") {
+    if ((event.type === "ball" || event.type === "match_start") && event.snapshot) {
       this.latestSnapshotByMatch.set(event.matchId, {
         seq: event.snapshot.currentSeq,
         snapshot: event.snapshot,
@@ -252,6 +258,9 @@ class MatchWebSocketHub {
 
     const clients = this.clientsByMatch.get(event.matchId);
     if (!clients || clients.size === 0) return;
+
+    // Serialize once for all live subscribers to minimize CPU overhead at scale
+    const serialized = JSON.stringify(event);
 
     for (const client of clients) {
       if (client.socket.readyState !== WebSocket.OPEN) continue;
@@ -268,7 +277,7 @@ class MatchWebSocketHub {
         client.lastSentSeq = event.seq;
       }
 
-      this.safeSend(client, event);
+      this.safeSendRaw(client, serialized);
     }
   }
 
@@ -279,6 +288,16 @@ class MatchWebSocketHub {
 
   getCachedSnapshot(matchId: string): MatchSnapshot | null {
     return this.latestSnapshotByMatch.get(matchId)?.snapshot ?? null;
+  }
+
+  updateCachedSnapshot(matchId: string, snapshot: MatchSnapshot): void {
+    const prev = this.latestSnapshotByMatch.get(matchId);
+    if (!prev || snapshot.currentSeq >= prev.seq) {
+      this.latestSnapshotByMatch.set(matchId, {
+        seq: snapshot.currentSeq,
+        snapshot,
+      });
+    }
   }
 
   getConnectedCount(matchId?: string): number {

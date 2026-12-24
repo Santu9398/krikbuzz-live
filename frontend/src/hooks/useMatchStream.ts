@@ -131,14 +131,16 @@ export function useMatchStream(matchId = "demo") {
         const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
         if (msg.type === "ball") {
           const ball = msg.ball as BallPayload;
-          const snap = msg.snapshot as MatchSnapshot;
+          const snap = msg.snapshot as MatchSnapshot | undefined;
           if (ball.seq <= lastSeqRef.current) {
             return;
           }
           lastSeqRef.current = ball.seq;
           localStorage.setItem(`${LAST_SEQ_PREFIX}${matchId}`, String(ball.seq));
-          setSnapshot(snap);
-          persistSnapshot(snap);
+          if (snap) {
+            setSnapshot(snap);
+            persistSnapshot(snap);
+          }
           setBalls((prev) => {
             if (prev.some((b) => b.seq === ball.seq)) return prev;
             return [...prev, ball].slice(-40);

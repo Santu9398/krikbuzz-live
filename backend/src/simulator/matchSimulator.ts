@@ -723,16 +723,46 @@ class MatchSimulator {
 
       if (!txResult) return null;
 
-      const snapshot = await getMatchSnapshot(matchId);
-      if (!snapshot) return null;
+      // Broadcast immediately after DB commit without waiting on extra snapshot DB round-trips;
+      // refresh the cached full snapshot asynchronously in the background when needed.
+      const cached = wsHub.getCachedSnapshot(matchId);
+      const snapshot =
+        cached &&
+        cached.cycleId === txResult.cycleId &&
+        txResult.endedInningsNumber === null &&
+        !txResult.newCycleStarted
+          ? {
+              ...cached,
+              currentSeq: txResult.ballPayload.seq,
+              recentBalls: [...cached.recentBalls, txResult.ballPayload].slice(-24),
+              innings: cached.innings.map((inn) =>
+                inn.inningsNumber === txResult.ballPayload.inningsNumber
+                  ? {
+                      ...inn,
+                      totalRuns: txResult.ballPayload.scoreRunsAfter,
+                      wickets: txResult.ballPayload.scoreWicketsAfter,
+                      overs: txResult.ballPayload.oversAfter,
+                    }
+                  : inn
+              ),
+            }
+          : await getMatchSnapshot(matchId);
 
-      // Broadcast committed delivery immediately (<500ms, never waiting for AI)
+      // Broadcast committed delivery immediately (<500ms, never waiting for AI or extra DB reads)
       await wsHub.broadcast({
         type: "ball",
         seq: txResult.ballPayload.seq,
         matchId,
+        broadcastedAt: new Date().toISOString(),
         ball: txResult.ballPayload,
-        snapshot,
+        ...(snapshot ? { snapshot } : {}),
+      });
+
+      // Refresh full batter/bowler snapshot asynchronously in background so REST + subsequent balls stay exact
+      void getMatchSnapshot(matchId).then((fresh) => {
+        if (fresh) {
+          wsHub.updateCachedSnapshot(matchId, fresh);
+        }
       });
 
       // Async AI commentary queue
@@ -789,7 +819,7 @@ class MatchSimulator {
         });
       }
 
-      if (txResult.newCycleStarted) {
+      if (txResult.newCycleStarted && snapshot) {
         await wsHub.broadcast({
           type: "match_start",
           matchId,
@@ -799,7 +829,8 @@ class MatchSimulator {
         });
       }
 
-      return { ball: txResult.ballPayload, snapshot };
+      const finalSnapshot = snapshot ?? (await getMatchSnapshot(matchId));
+      return finalSnapshot ? { ball: txResult.ballPayload, snapshot: finalSnapshot } : null;
     } catch (err) {
       logger.error("Simulator step failed", {
         matchId,

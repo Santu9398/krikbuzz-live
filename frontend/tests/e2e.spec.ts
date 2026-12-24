@@ -84,6 +84,19 @@ test.describe("Krikbuzz Live E2E & Responsive Verification", () => {
     await expect(page).toHaveURL(/\/leaderboard/);
     await expect(page.getByText("Prediction Leaderboard")).toBeVisible({ timeout: 15_000 });
 
+    // Offline PWA verification: wait for SW registration, go offline, verify cached scorecard banner
+    await page.evaluate(async () => {
+      if ("serviceWorker" in navigator) {
+        await navigator.serviceWorker.ready;
+      }
+    });
+    await page.context().setOffline(true);
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await expect(page.getByText(/Offline mode active/i)).toBeVisible({ timeout: 10_000 });
+    await page.getByRole("link", { name: "Scorecard" }).click();
+    await expect(page.getByText(/Batting|Batter/i).first()).toBeVisible({ timeout: 10_000 });
+    await page.context().setOffline(false);
+
     expect(consoleErrors).toEqual([]);
   });
 });
