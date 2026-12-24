@@ -63,7 +63,7 @@ class CommentaryQueue {
   private readonly maxQueueSize = 40;
   private readonly batchSize = 5;
   private readonly maxBatchWaitMs = 10_000;
-  private readonly minAiBatchIntervalMs = 12_000; // ~5 RPM max -> quota-safe for 43,200 daily deliveries
+  private readonly minAiBatchIntervalMs = 8_500; // ~6 RPM max -> matches 5-ball batches cleanly on free-tier quota
   private readonly queue: BallPayload[] = [];
   private readonly pendingBallIds = new Set<string>();
   private flushTimer: NodeJS.Timeout | null = null;
