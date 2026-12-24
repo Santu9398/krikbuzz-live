@@ -191,7 +191,7 @@ export async function submitPrediction(
           bucket: bucketToPrisma(parsed.bucket),
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 15000 });
 
     res.status(201).json({
       prediction: {

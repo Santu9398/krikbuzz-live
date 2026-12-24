@@ -148,7 +148,7 @@ class MatchSimulator {
       });
 
       return cycle.id;
-    });
+    }, { maxWait: 10000, timeout: 15000 });
 
     return cycleId;
   }
@@ -712,7 +712,7 @@ class MatchSimulator {
           matchEndInfo,
           newCycleStarted,
         };
-      });
+      }, { maxWait: 10000, timeout: 15000 });
 
       if (!txResult) return null;
 

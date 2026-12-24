@@ -1,6 +1,6 @@
 import type { Server as HttpServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import type { WsEventMessage } from "@krikbuzz/shared";
+import type { BallPayload, MatchSnapshot, WsEventMessage } from "@krikbuzz/shared";
 import { prisma } from "../config/prisma";
 import { INSTANCE_ID, redisCoordinator } from "../config/redis";
 import { getBallsSince, getMatchSnapshot } from "../services/snapshotService";
@@ -18,6 +18,12 @@ interface ClientState {
 class MatchWebSocketHub {
   private wss: WebSocketServer | null = null;
   private clientsByMatch = new Map<string, Set<ClientState>>();
+  private latestSnapshotByMatch = new Map<string, { seq: number; snapshot: MatchSnapshot }>();
+  private inFlightHighWater = new Map<string, Promise<number>>();
+  private inFlightReplay = new Map<
+    string,
+    Promise<{ balls: BallPayload[]; snapshot: MatchSnapshot | null }>
+  >();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private redisWired = false;
 
@@ -120,7 +126,6 @@ class MatchWebSocketHub {
 
   private safeSend(client: ClientState, payload: unknown): void {
     if (client.socket.readyState !== WebSocket.OPEN) return;
-    // Backpressure protection: skip non-critical frames if send queue > 2MB
     if (client.socket.bufferedAmount > 2 * 1024 * 1024) {
       logger.warn("WebSocket client backpressure threshold exceeded; dropping frame", {
         matchId: client.matchId,
@@ -131,18 +136,58 @@ class MatchWebSocketHub {
     client.socket.send(JSON.stringify(payload));
   }
 
+  private async getHighWaterSeq(matchId: string): Promise<number> {
+    const cached = this.latestSnapshotByMatch.get(matchId);
+    if (cached) return cached.seq;
+
+    const existing = this.inFlightHighWater.get(matchId);
+    if (existing) return existing;
+
+    const promise = prisma.match
+      .findUnique({
+        where: { id: matchId },
+        select: { currentSeq: true },
+      })
+      .then((m) => m?.currentSeq ?? 0)
+      .finally(() => {
+        this.inFlightHighWater.delete(matchId);
+      });
+
+    this.inFlightHighWater.set(matchId, promise);
+    return promise;
+  }
+
+  private async fetchReplayBatch(
+    matchId: string,
+    since: number
+  ): Promise<{ balls: BallPayload[]; snapshot: MatchSnapshot | null }> {
+    const cacheKey = `${matchId}:${since}`;
+    const existing = this.inFlightReplay.get(cacheKey);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      const balls = await getBallsSince(matchId, since, 500);
+      const cachedSnap = this.latestSnapshotByMatch.get(matchId)?.snapshot ?? null;
+      const snapshot = cachedSnap ?? (await getMatchSnapshot(matchId));
+      return { balls, snapshot };
+    })().finally(() => {
+      this.inFlightReplay.delete(cacheKey);
+    });
+
+    this.inFlightReplay.set(cacheKey, promise);
+    return promise;
+  }
+
   private async replayMissingEvents(client: ClientState, since: number): Promise<void> {
     try {
-      const match = await prisma.match.findUnique({
-        where: { id: client.matchId },
-        select: { currentSeq: true },
-      });
-      const highWaterSeq = match?.currentSeq ?? 0;
+      const highWaterSeq = await this.getHighWaterSeq(client.matchId);
 
       let replayedCount = 0;
       if (highWaterSeq > since) {
-        const missingBalls = await getBallsSince(client.matchId, since, 500);
-        const snapshot = await getMatchSnapshot(client.matchId);
+        const { balls: missingBalls, snapshot } = await this.fetchReplayBatch(
+          client.matchId,
+          since
+        );
         if (snapshot) {
           for (const ball of missingBalls) {
             if (client.socket.readyState !== WebSocket.OPEN) return;
@@ -198,6 +243,13 @@ class MatchWebSocketHub {
   }
 
   private deliverToLocalClients(event: WsEventMessage): void {
+    if (event.type === "ball" || event.type === "match_start") {
+      this.latestSnapshotByMatch.set(event.matchId, {
+        seq: event.snapshot.currentSeq,
+        snapshot: event.snapshot,
+      });
+    }
+
     const clients = this.clientsByMatch.get(event.matchId);
     if (!clients || clients.size === 0) return;
 
