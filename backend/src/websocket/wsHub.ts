@@ -277,6 +277,10 @@ class MatchWebSocketHub {
     await redisCoordinator.publish(event as unknown as Record<string, unknown>);
   }
 
+  getCachedSnapshot(matchId: string): MatchSnapshot | null {
+    return this.latestSnapshotByMatch.get(matchId)?.snapshot ?? null;
+  }
+
   getConnectedCount(matchId?: string): number {
     if (matchId) {
       return this.clientsByMatch.get(matchId)?.size ?? 0;

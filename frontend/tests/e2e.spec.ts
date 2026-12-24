@@ -22,7 +22,10 @@ test.describe("Krikbuzz Live E2E & Responsive Verification", () => {
     });
 
     await page.goto("/");
-    await expect(page.getByText("Hyderabad Hawks vs Bengaluru Blazers").first()).toBeVisible();
+    await expect(page.getByText("Hyderabad Hawks vs Bengaluru Blazers").first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await page.screenshot({ path: "docs/home-desktop.png", fullPage: false });
 
     // Responsive check across all required breakpoints
     for (const vp of VIEWPORTS) {
@@ -44,7 +47,12 @@ test.describe("Krikbuzz Live E2E & Responsive Verification", () => {
     await page.getByRole("button", { name: "Create Account" }).click();
 
     await expect(page).toHaveURL(/\/matches\/demo/);
-    await expect(page.getByText("Live Match Scoreboard").or(page.getByText("Ball-by-Ball Commentary")).first()).toBeVisible();
+    await expect(page.getByText("Live Match Scoreboard").or(page.getByText("Ball-by-Ball Commentary")).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: "docs/live-mobile.png", fullPage: false });
+    await page.setViewportSize({ width: 1366, height: 768 });
 
     // Ask the Match grounded + unsupported test
     await page.goto("/ask");

@@ -64,25 +64,32 @@ export function useMatchStream(matchId = "demo") {
   const loadInitial = useCallback(async () => {
     try {
       setError(null);
-      const [matchRes, commRes, chatRes, lbRes] = await Promise.all([
-        api.getMatch(matchId),
-        api.getCommentary(matchId),
-        api.getChat(matchId),
-        api.getLeaderboard(matchId),
-      ]);
-
+      const matchRes = await api.getMatch(matchId);
       if (!mountedRef.current) return;
+
       setSnapshot(matchRes.match);
       setBalls(matchRes.match.recentBalls);
       const highSeq = matchRes.match.currentSeq;
       lastSeqRef.current = highSeq;
       localStorage.setItem(`${LAST_SEQ_PREFIX}${matchId}`, String(highSeq));
       persistSnapshot(matchRes.match);
+      setLoading(false);
 
-      setCommentary(commRes.commentary);
-      setChatMessages(chatRes.messages);
-      setLeaderboard(lbRes.leaderboard);
-      setCurrentUserRank(lbRes.currentUserRank);
+      // Load secondary feeds independently so initial scoreboard renders immediately
+      void Promise.allSettled([
+        api.getCommentary(matchId).then((r) => {
+          if (mountedRef.current) setCommentary(r.commentary);
+        }),
+        api.getChat(matchId).then((r) => {
+          if (mountedRef.current) setChatMessages(r.messages);
+        }),
+        api.getLeaderboard(matchId).then((r) => {
+          if (mountedRef.current) {
+            setLeaderboard(r.leaderboard);
+            setCurrentUserRank(r.currentUserRank);
+          }
+        }),
+      ]);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load live match data");

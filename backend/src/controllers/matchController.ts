@@ -83,7 +83,7 @@ export async function listMatches(_req: Request, res: Response, next: NextFuncti
 export async function getMatchById(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const matchId = getParamString(req.params.id);
-    const snapshot = await getMatchSnapshot(matchId);
+    const snapshot = wsHub.getCachedSnapshot(matchId) ?? (await getMatchSnapshot(matchId));
     if (!snapshot) {
       throw new AppError(404, "Match not found", "MATCH_NOT_FOUND");
     }
