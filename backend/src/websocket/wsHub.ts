@@ -1,0 +1,254 @@
+import type { Server as HttpServer } from "node:http";
+import { WebSocket, WebSocketServer } from "ws";
+import type { WsEventMessage } from "@krikbuzz/shared";
+import { prisma } from "../config/prisma";
+import { INSTANCE_ID, redisCoordinator } from "../config/redis";
+import { getBallsSince, getMatchSnapshot } from "../services/snapshotService";
+import { logger } from "../utils/logger";
+
+interface ClientState {
+  socket: WebSocket;
+  matchId: string;
+  isAlive: boolean;
+  isReplaying: boolean;
+  lastSentSeq: number;
+  buffer: WsEventMessage[];
+}
+
+class MatchWebSocketHub {
+  private wss: WebSocketServer | null = null;
+  private clientsByMatch = new Map<string, Set<ClientState>>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private redisWired = false;
+
+  attach(server: HttpServer): void {
+    this.wss = new WebSocketServer({ server, path: "/ws" });
+
+    if (!this.redisWired) {
+      this.redisWired = true;
+      redisCoordinator.onMessage((_channel, raw) => {
+        try {
+          const parsed = JSON.parse(raw) as WsEventMessage & { originInstanceId?: string };
+          if (parsed.originInstanceId === INSTANCE_ID) return;
+          const { originInstanceId: _ignored, ...event } = parsed;
+          this.deliverToLocalClients(event as WsEventMessage);
+        } catch {
+          // ignore malformed pub/sub message
+        }
+      });
+    }
+
+    this.wss.on("connection", (socket, req) => {
+      const url = new URL(req.url ?? "/ws", "http://localhost");
+      const matchId = url.searchParams.get("matchId")?.trim() || "demo";
+      const sinceRaw = url.searchParams.get("since");
+      const since = sinceRaw !== null && !Number.isNaN(Number(sinceRaw)) ? Number(sinceRaw) : null;
+
+      const client: ClientState = {
+        socket,
+        matchId,
+        isAlive: true,
+        isReplaying: since !== null,
+        lastSentSeq: since ?? 0,
+        buffer: [],
+      };
+
+      this.registerClient(client);
+
+      socket.on("pong", () => {
+        client.isAlive = true;
+      });
+
+      socket.on("message", (data) => {
+        try {
+          const parsed = JSON.parse(String(data)) as { type?: string };
+          if (parsed.type === "ping") {
+            this.safeSend(client, { type: "pong" });
+          }
+        } catch {
+          // ignore invalid client control frames
+        }
+      });
+
+      socket.on("close", () => {
+        this.unregisterClient(client);
+      });
+
+      socket.on("error", () => {
+        this.unregisterClient(client);
+      });
+
+      if (since !== null) {
+        void this.replayMissingEvents(client, since);
+      }
+    });
+
+    this.heartbeatTimer = setInterval(() => {
+      for (const clients of this.clientsByMatch.values()) {
+        for (const client of clients) {
+          if (!client.isAlive) {
+            client.socket.terminate();
+            this.unregisterClient(client);
+            continue;
+          }
+          client.isAlive = false;
+          if (client.socket.readyState === WebSocket.OPEN) {
+            client.socket.ping();
+          }
+        }
+      }
+    }, 25_000);
+  }
+
+  private registerClient(client: ClientState): void {
+    let set = this.clientsByMatch.get(client.matchId);
+    if (!set) {
+      set = new Set();
+      this.clientsByMatch.set(client.matchId, set);
+    }
+    set.add(client);
+  }
+
+  private unregisterClient(client: ClientState): void {
+    const set = this.clientsByMatch.get(client.matchId);
+    if (!set) return;
+    set.delete(client);
+    if (set.size === 0) {
+      this.clientsByMatch.delete(client.matchId);
+    }
+  }
+
+  private safeSend(client: ClientState, payload: unknown): void {
+    if (client.socket.readyState !== WebSocket.OPEN) return;
+    // Backpressure protection: skip non-critical frames if send queue > 2MB
+    if (client.socket.bufferedAmount > 2 * 1024 * 1024) {
+      logger.warn("WebSocket client backpressure threshold exceeded; dropping frame", {
+        matchId: client.matchId,
+        bufferedAmount: client.socket.bufferedAmount,
+      });
+      return;
+    }
+    client.socket.send(JSON.stringify(payload));
+  }
+
+  private async replayMissingEvents(client: ClientState, since: number): Promise<void> {
+    try {
+      const match = await prisma.match.findUnique({
+        where: { id: client.matchId },
+        select: { currentSeq: true },
+      });
+      const highWaterSeq = match?.currentSeq ?? 0;
+
+      let replayedCount = 0;
+      if (highWaterSeq > since) {
+        const missingBalls = await getBallsSince(client.matchId, since, 500);
+        const snapshot = await getMatchSnapshot(client.matchId);
+        if (snapshot) {
+          for (const ball of missingBalls) {
+            if (client.socket.readyState !== WebSocket.OPEN) return;
+            if (ball.seq <= client.lastSentSeq) continue;
+            this.safeSend(client, {
+              type: "ball",
+              seq: ball.seq,
+              matchId: client.matchId,
+              ball,
+              snapshot,
+            });
+            client.lastSentSeq = ball.seq;
+            replayedCount += 1;
+          }
+        }
+      }
+
+      // Drain buffered live events in order without duplicates
+      const bufferedBalls = client.buffer
+        .filter((e): e is Extract<WsEventMessage, { type: "ball" }> => e.type === "ball")
+        .sort((a, b) => a.seq - b.seq);
+      const otherBuffered = client.buffer.filter((e) => e.type !== "ball");
+
+      for (const ballEvent of bufferedBalls) {
+        if (ballEvent.seq <= client.lastSentSeq) continue;
+        this.safeSend(client, ballEvent);
+        client.lastSentSeq = ballEvent.seq;
+      }
+
+      for (const event of otherBuffered) {
+        this.safeSend(client, event);
+      }
+
+      client.buffer = [];
+      client.isReplaying = false;
+
+      this.safeSend(client, {
+        type: "replay_complete",
+        matchId: client.matchId,
+        since,
+        replayedCount,
+        highWaterSeq: Math.max(highWaterSeq, client.lastSentSeq),
+      });
+    } catch (err) {
+      logger.error("WebSocket replay failed", {
+        matchId: client.matchId,
+        since,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      client.buffer = [];
+      client.isReplaying = false;
+    }
+  }
+
+  private deliverToLocalClients(event: WsEventMessage): void {
+    const clients = this.clientsByMatch.get(event.matchId);
+    if (!clients || clients.size === 0) return;
+
+    for (const client of clients) {
+      if (client.socket.readyState !== WebSocket.OPEN) continue;
+
+      if (client.isReplaying) {
+        if (client.buffer.length < 200) {
+          client.buffer.push(event);
+        }
+        continue;
+      }
+
+      if (event.type === "ball") {
+        if (event.seq <= client.lastSentSeq) continue;
+        client.lastSentSeq = event.seq;
+      }
+
+      this.safeSend(client, event);
+    }
+  }
+
+  async broadcast(event: WsEventMessage): Promise<void> {
+    this.deliverToLocalClients(event);
+    await redisCoordinator.publish(event as unknown as Record<string, unknown>);
+  }
+
+  getConnectedCount(matchId?: string): number {
+    if (matchId) {
+      return this.clientsByMatch.get(matchId)?.size ?? 0;
+    }
+    let total = 0;
+    for (const set of this.clientsByMatch.values()) {
+      total += set.size;
+    }
+    return total;
+  }
+
+  async close(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.wss) {
+      await new Promise<void>((resolve) => {
+        this.wss?.close(() => resolve());
+      });
+      this.wss = null;
+    }
+    this.clientsByMatch.clear();
+  }
+}
+
+export const wsHub = new MatchWebSocketHub();
