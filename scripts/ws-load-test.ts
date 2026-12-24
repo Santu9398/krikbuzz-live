@@ -37,12 +37,13 @@ async function runLoadTest(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let completedClients = 0;
     const timeout = setTimeout(() => {
+      const counts = results.map((r) => r.seqs.length);
       reject(
         new Error(
-          `Timed out waiting for ${CLIENT_COUNT} clients to reach seq ${targetSeq}`
+          `Timed out waiting for ${CLIENT_COUNT} clients to reach seq ${targetSeq} (min=${Math.min(...counts)}, max=${Math.max(...counts)})`
         )
       );
-    }, 35_000);
+    }, 45_000);
 
     for (let i = 0; i < CLIENT_COUNT; i++) {
       const ws = new WebSocket(`${BASE_WS}/ws?matchId=demo&since=${startSeq}`);

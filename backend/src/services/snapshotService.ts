@@ -18,43 +18,44 @@ export async function getMatchSnapshot(matchId: string): Promise<MatchSnapshot |
   const match = await prisma.match.findUnique({ where: { id: matchId } });
   if (!match || !match.currentCycleId) return null;
 
-  const cycle = await prisma.matchCycle.findUnique({
-    where: { id: match.currentCycleId },
-    include: {
-      innings: {
-        orderBy: { inningsNumber: "asc" },
-        include: {
-          battingTeam: true,
-          bowlingTeam: true,
-          batterStats: {
-            include: { player: true },
-            orderBy: { battingPosition: "asc" },
-          },
-          bowlerStats: {
-            include: { player: true },
-            orderBy: { player: { battingOrder: "asc" } },
+  const [cycle, recentBallsDb] = await Promise.all([
+    prisma.matchCycle.findUnique({
+      where: { id: match.currentCycleId },
+      include: {
+        innings: {
+          orderBy: { inningsNumber: "asc" },
+          include: {
+            battingTeam: true,
+            bowlingTeam: true,
+            batterStats: {
+              include: { player: true },
+              orderBy: { battingPosition: "asc" },
+            },
+            bowlerStats: {
+              include: { player: true },
+              orderBy: { player: { battingOrder: "asc" } },
+            },
           },
         },
+        inningsSummaries: {
+          orderBy: { inningsNumber: "asc" },
+        },
       },
-      inningsSummaries: {
-        orderBy: { inningsNumber: "asc" },
+    }),
+    prisma.ball.findMany({
+      where: { matchId, cycleId: match.currentCycleId },
+      orderBy: { seq: "desc" },
+      take: 24,
+      include: {
+        batter: true,
+        nonStriker: true,
+        bowler: true,
+        commentary: true,
       },
-    },
-  });
+    }),
+  ]);
 
   if (!cycle) return null;
-
-  const recentBallsDb = await prisma.ball.findMany({
-    where: { matchId, cycleId: cycle.id },
-    orderBy: { seq: "desc" },
-    take: 24,
-    include: {
-      batter: true,
-      nonStriker: true,
-      bowler: true,
-      commentary: true,
-    },
-  });
 
   const inningsSnapshots: InningsSnapshot[] = cycle.innings.map((inn) => {
     const remainingBalls = Math.max(0, 120 - inn.legalBalls);

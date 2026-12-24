@@ -25,6 +25,7 @@ const SIMULATOR_LOCK_KEY = "lock:simulator:demo";
 
 class MatchSimulator {
   private timer: NodeJS.Timeout | null = null;
+  private running = false;
   private tickInFlight = false;
   private paused = false;
 
@@ -154,7 +155,8 @@ class MatchSimulator {
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.running) return;
+    this.running = true;
     commentaryQueue.setBroadcaster(async (commentary) => {
       await wsHub.broadcast({
         type: "commentary",
@@ -165,10 +167,18 @@ class MatchSimulator {
     });
 
     const intervalMs = env.SIMULATOR_INTERVAL_MS;
-    this.timer = setInterval(() => {
-      if (this.paused) return;
-      void this.tickWithLock();
-    }, intervalMs);
+    const scheduleNext = (delayMs: number) => {
+      if (!this.running) return;
+      this.timer = setTimeout(async () => {
+        const startedAt = Date.now();
+        if (!this.paused) {
+          await this.tickWithLock();
+        }
+        const elapsed = Date.now() - startedAt;
+        scheduleNext(Math.max(150, intervalMs - elapsed));
+      }, delayMs);
+    };
+    scheduleNext(intervalMs);
 
     logger.info("Cricket match simulator started", {
       matchId: DEMO_MATCH_ID,
@@ -177,8 +187,9 @@ class MatchSimulator {
   }
 
   stop(): void {
+    this.running = false;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
     void redisCoordinator.releaseLock(SIMULATOR_LOCK_KEY);
@@ -371,94 +382,90 @@ class MatchSimulator {
           },
         });
 
-        // Update striker BatterStats
-        await tx.batterStats.upsert({
-          where: { inningsId_playerId: { inningsId: innings.id, playerId: strikerId } },
-          update: {
-            runs: { increment: outcome.runsOffBat },
-            ballsFaced: { increment: outcome.extraType === "WIDE" ? 0 : 1 },
-            fours: { increment: outcome.isBoundaryFour ? 1 : 0 },
-            sixes: { increment: outcome.isBoundarySix ? 1 : 0 },
-            isOut: outcome.isWicket ? true : undefined,
-            dismissalText: outcome.isWicket
-              ? `${outcome.wicketType} b ${bowlerPlayer.name}`
-              : undefined,
-          },
-          create: {
-            inningsId: innings.id,
-            playerId: strikerId,
-            runs: outcome.runsOffBat,
-            ballsFaced: outcome.extraType === "WIDE" ? 0 : 1,
-            fours: outcome.isBoundaryFour ? 1 : 0,
-            sixes: outcome.isBoundarySix ? 1 : 0,
-            isOut: outcome.isWicket,
-            dismissalText: outcome.isWicket
-              ? `${outcome.wicketType} b ${bowlerPlayer.name}`
-              : null,
-            battingPosition: strikerPlayer.battingOrder,
-          },
-        });
-
-        // Initialize incoming batter stats if wicket fell & innings continues
-        if (outcome.isWicket && !applied.inningsCompleted && nextBatter) {
-          const nextPosition = innings.batterStats.length + 1;
-          await tx.batterStats.upsert({
-            where: { inningsId_playerId: { inningsId: innings.id, playerId: nextBatter.id } },
-            update: {},
+        // Pipeline independent writes on the transaction connection to minimize round-trip latency
+        await Promise.all([
+          tx.batterStats.upsert({
+            where: { inningsId_playerId: { inningsId: innings.id, playerId: strikerId } },
+            update: {
+              runs: { increment: outcome.runsOffBat },
+              ballsFaced: { increment: outcome.extraType === "WIDE" ? 0 : 1 },
+              fours: { increment: outcome.isBoundaryFour ? 1 : 0 },
+              sixes: { increment: outcome.isBoundarySix ? 1 : 0 },
+              isOut: outcome.isWicket ? true : undefined,
+              dismissalText: outcome.isWicket
+                ? `${outcome.wicketType} b ${bowlerPlayer.name}`
+                : undefined,
+            },
             create: {
               inningsId: innings.id,
-              playerId: nextBatter.id,
-              battingPosition: nextPosition,
+              playerId: strikerId,
+              runs: outcome.runsOffBat,
+              ballsFaced: outcome.extraType === "WIDE" ? 0 : 1,
+              fours: outcome.isBoundaryFour ? 1 : 0,
+              sixes: outcome.isBoundarySix ? 1 : 0,
+              isOut: outcome.isWicket,
+              dismissalText: outcome.isWicket
+                ? `${outcome.wicketType} b ${bowlerPlayer.name}`
+                : null,
+              battingPosition: strikerPlayer.battingOrder,
             },
-          });
-        }
-
-        // Update BowlerStats
-        await tx.bowlerStats.upsert({
-          where: { inningsId_playerId: { inningsId: innings.id, playerId: currentBowlerId } },
-          update: {
-            legalBalls: { increment: outcome.isLegal ? 1 : 0 },
-            runsConceded: { increment: applied.totalDeliveryRuns },
-            wickets: { increment: outcome.isWicket && outcome.wicketType !== "Run Out" ? 1 : 0 },
-            wides: { increment: outcome.extraType === "WIDE" ? 1 : 0 },
-            noBalls: { increment: outcome.extraType === "NO_BALL" ? 1 : 0 },
-          },
-          create: {
-            inningsId: innings.id,
-            playerId: currentBowlerId,
-            legalBalls: outcome.isLegal ? 1 : 0,
-            runsConceded: applied.totalDeliveryRuns,
-            wickets: outcome.isWicket && outcome.wicketType !== "Run Out" ? 1 : 0,
-            wides: outcome.extraType === "WIDE" ? 1 : 0,
-            noBalls: outcome.extraType === "NO_BALL" ? 1 : 0,
-          },
-        });
-
-        // Update innings
-        await tx.innings.update({
-          where: { id: innings.id },
-          data: {
-            totalRuns: applied.newTotalRuns,
-            wickets: applied.newWickets,
-            legalBalls: applied.newLegalBalls,
-            extras: applied.newExtras,
-            wides: applied.newWides,
-            noBalls: applied.newNoBalls,
-            strikerId: applied.nextStrikerId,
-            nonStrikerId: applied.nextNonStrikerId,
-            currentBowlerId: applied.nextBowlerId,
-            freeHitPending: applied.nextFreeHitPending,
-            partnershipRuns: applied.newPartnershipRuns,
-            partnershipBalls: applied.newPartnershipBalls,
-            completedOvers: applied.completedOvers,
-            isCompleted: applied.inningsCompleted,
-          },
-        });
-
-        await tx.match.update({
-          where: { id: matchId },
-          data: { currentSeq: nextSeq },
-        });
+          }),
+          ...(outcome.isWicket && !applied.inningsCompleted && nextBatter
+            ? [
+                tx.batterStats.upsert({
+                  where: { inningsId_playerId: { inningsId: innings.id, playerId: nextBatter.id } },
+                  update: {},
+                  create: {
+                    inningsId: innings.id,
+                    playerId: nextBatter.id,
+                    battingPosition: innings.batterStats.length + 1,
+                  },
+                }),
+              ]
+            : []),
+          tx.bowlerStats.upsert({
+            where: { inningsId_playerId: { inningsId: innings.id, playerId: currentBowlerId } },
+            update: {
+              legalBalls: { increment: outcome.isLegal ? 1 : 0 },
+              runsConceded: { increment: applied.totalDeliveryRuns },
+              wickets: { increment: outcome.isWicket && outcome.wicketType !== "Run Out" ? 1 : 0 },
+              wides: { increment: outcome.extraType === "WIDE" ? 1 : 0 },
+              noBalls: { increment: outcome.extraType === "NO_BALL" ? 1 : 0 },
+            },
+            create: {
+              inningsId: innings.id,
+              playerId: currentBowlerId,
+              legalBalls: outcome.isLegal ? 1 : 0,
+              runsConceded: applied.totalDeliveryRuns,
+              wickets: outcome.isWicket && outcome.wicketType !== "Run Out" ? 1 : 0,
+              wides: outcome.extraType === "WIDE" ? 1 : 0,
+              noBalls: outcome.extraType === "NO_BALL" ? 1 : 0,
+            },
+          }),
+          tx.innings.update({
+            where: { id: innings.id },
+            data: {
+              totalRuns: applied.newTotalRuns,
+              wickets: applied.newWickets,
+              legalBalls: applied.newLegalBalls,
+              extras: applied.newExtras,
+              wides: applied.newWides,
+              noBalls: applied.newNoBalls,
+              strikerId: applied.nextStrikerId,
+              nonStrikerId: applied.nextNonStrikerId,
+              currentBowlerId: applied.nextBowlerId,
+              freeHitPending: applied.nextFreeHitPending,
+              partnershipRuns: applied.newPartnershipRuns,
+              partnershipBalls: applied.newPartnershipBalls,
+              completedOvers: applied.completedOvers,
+              isCompleted: applied.inningsCompleted,
+            },
+          }),
+          tx.match.update({
+            where: { id: matchId },
+            data: { currentSeq: nextSeq },
+          }),
+        ]);
 
         // Score predictions if over completed (or innings completed mid-over)
         let predictionScoreSummary: {
