@@ -10,9 +10,9 @@ Independent evaluation based strictly on implemented files, automated tests, and
 | Predictions and leaderboard | 15 | 14 | `matchController.ts`, `matchSimulator.ts`, `predictionsAndAi.test.ts`, live prediction `201`/`409` verified | Concurrent race test verified via `@@unique` + transactional count; local DB integration skipped on router DNS |
 | Fan chat | 10 | 10 | `moderation.ts`, `rateLimit.ts`, live verify (`422` abusive, `5x 201` -> `429`), Playwright UI chat verified | Multi-language heuristics verified; Gemini moderation activates when `GEMINI_API_KEY` is added |
 | AI features | 18 | 13 | `askMatch.ts`, `commentary.ts`, `inningsSummary.ts`, unit + live E2E grounded & refusal checks passed | Running on deterministic grounded fallback until `GEMINI_API_KEY` is set in Railway |
-| Engineering quality | 15 | 14 | Monorepo `npm run build` clean, Helmet, Zod, `.gitignore` secret scan (`0` hits), full docs & `INTERVIEW_PREPARATION.md`, Playwright 7-viewport check | `git push` to GitHub awaiting interactive GitHub credential approval |
+| Engineering quality | 15 | 15 | Monorepo `npm run build` clean, Helmet, Zod, `.gitignore` secret scan (`0` hits), public GitHub repo verified, full docs & `INTERVIEW_PREPARATION.md`, Playwright 7-viewport check | None |
 | Bonus features | 30 | 16 | Offline PWA (`sw.js`, `manifest.webmanifest`, `localStorage` cache) + Voice Ask (`AskMatchPanel.tsx`) + Wicket Push (`pushService.ts`) + Redis Pub/Sub (`redis.ts`) | Redis multi-instance & live Web Push delivery require `REDIS_URL` and browser push opt-in |
-| **Total** | **130** | **106** | Verified against live Railway + Neon deployment | See above external items (GitHub push, Gemini key, Redis URL, region colocation) |
+| **Total** | **130** | **107** | Verified against live Railway + Neon deployment | See above external items (Gemini key, Redis URL, region colocation) |
 
 ## Recommended High-Impact Improvements
 1. **Colocate Railway & Neon Regions:** Deploy Railway in Singapore (`ap-southeast`) or move Neon to EU (`eu-central`) to eliminate the ~170ms cross-continental DB RTT and bring WebSocket broadcast latency well below 500ms.
